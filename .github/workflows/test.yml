@@ -1,48 +1,60 @@
+name: Test
+
 on:
   push:
     branches:
       - master
+      - feature/rdbms
   pull_request:
     branches:
       - master
+      - feature/rdbms
 
-name: test
+env:
+  CARGO_TERM_COLOR: always
+  DATABASE_URL: postgres://postgres:asdqwe@localhost:5432/beatrix
 
 jobs:
-  test:
-    name: Test and Code coverage
+  postgres-tests:
+    name: PostgreSQL Tests
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        mongodb-version: [4.2]
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: asdqwe
+          POSTGRES_DB: beatrix
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v2
+        uses: actions/checkout@v4
 
-      - name: Install stable toolchain
-        uses: actions-rs/toolchain@v1
-        with:
-          toolchain: stable
-          override: true
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Start MongoDB v${{ matrix.mongodb-version }}
-        uses: supercharge/mongodb-github-action@1.2.0
-        with:
-          mongodb-version: ${{ matrix.mongodb-version }}
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
 
-      - name: Run cargo-tarpaulin
-        uses: actions-rs/tarpaulin@v0.1
-        with:
-          version: '0.9.0'
-          args: '-- --test-threads 1'
+      - name: Install PostgreSQL client
+        run: sudo apt-get update && sudo apt-get install -y postgresql-client
 
-      - name: Upload to codecov.io
-        uses: codecov/codecov-action@v1.0.2
-        with:
-          token: ${{secrets.CODECOV_TOKEN}}
+      - name: Seed test database
+        run: PGPASSWORD=asdqwe psql -h localhost -U postgres -d beatrix -f tests/rdms/postgres/setup.sql
 
-      - name: Archive code coverage results
-        uses: actions/upload-artifact@v1
-        with:
-          name: code-coverage-report
-          path: cobertura.xml
+      - name: Run unit & macro tests
+        run: |
+          cargo test -p beatrix_core --features "postgres,chrono"
+          cargo test -p beatrix_macro --lib
+          cargo test -p beatrix_cli
+
+      - name: Run PostgreSQL integration tests
+        run: cargo test --features "postgres,chrono" --test table-macro --test date-time --test postgres-features -p beatrix -- --test-threads=1

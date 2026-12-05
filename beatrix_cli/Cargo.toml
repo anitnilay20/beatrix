@@ -1,0 +1,13 @@
+[package]
+name = "beatrix_cli"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "beatrix"
+path = "src/main.rs"
+
+[dependencies]
+beatrix_core = { path = "../beatrix_core", version = "0.1.0", features = ["postgres", "chrono"] }
+tokio = { version = "1.49.0", features = ["full"] }
+chrono = "0.4.43"
