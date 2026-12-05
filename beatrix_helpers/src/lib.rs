@@ -30,8 +30,8 @@ pub fn generate_fields<T: Sql>(token: &str, table_name: &'static str) -> Vec<Col
                 .filter_map(|field| {
                     field.ident.as_ref().map(|ident| {
                         // Use custom name from attribute if present, otherwise use field name
-                        let column_name = get_field_name(field)
-                            .unwrap_or_else(|| ident.to_string());
+                        let column_name =
+                            get_field_name(field).unwrap_or_else(|| ident.to_string());
                         let column_name = Box::leak(column_name.into_boxed_str());
                         Column::new(table_name, column_name, None)
                     })

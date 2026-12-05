@@ -33,6 +33,24 @@ pub trait Table {
     fn select<DB: sqlx::Database>() -> crate::relational::select::Select<Self, DB>
     where
         Self: Sized;
+    fn insert<DB: sqlx::Database>() -> crate::relational::insert::Insert<Self, DB>
+    where
+        Self: Sized + Send + Sync,
+    {
+        crate::relational::insert::Insert::new(Self::table_details())
+    }
+    fn update<DB: sqlx::Database>() -> crate::relational::update::Update<Self, DB>
+    where
+        Self: Sized + Send + Sync,
+    {
+        crate::relational::update::Update::new(Self::table_details())
+    }
+    fn delete<DB: sqlx::Database>() -> crate::relational::delete::Delete<Self, DB>
+    where
+        Self: Sized + Send + Sync,
+    {
+        crate::relational::delete::Delete::new(Self::table_details())
+    }
 }
 
 impl<T: Database> SqlTable<T> for TableDetails {

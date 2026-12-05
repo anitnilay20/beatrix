@@ -1,19 +1,36 @@
+name: Lint
+
 on:
   push:
     branches:
       - master
+      - feature/rdbms
   pull_request:
     branches:
       - master
+      - feature/rdbms
 
-name: Lint
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
-  clippy_check:
+  lint:
+    name: Format & Clippy
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v1
-      - run: rustup component add clippy
-      - uses: actions-rs/clippy-check@v1
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          args: --all-features -- -D warnings
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy -p beatrix_core -p beatrix_macro -p beatrix_helpers -p beatrix_cli --features "postgres,chrono" -- -D warnings

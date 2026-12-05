@@ -45,8 +45,7 @@ fn gen_field_methods(ast: &DeriveInput, table_name: &str) -> TokenStream {
         let field_type = &field.ty;
 
         // Use custom name or fallback to the struct field's name
-        let col_name = get_attr_string(&field.attrs, "name")
-            .unwrap_or_else(|| ident.to_string());
+        let col_name = get_attr_string(&field.attrs, "name").unwrap_or_else(|| ident.to_string());
 
         // We use quote! to generate hardcoded string literals (&'static str)
         Some(quote! {
@@ -86,8 +85,8 @@ fn gen_from_row_impl(ast: &DeriveInput) -> TokenStream {
 
     let field_extracts = fields.into_iter().filter_map(|field| {
         let field_ident = field.ident.as_ref()?;
-        let col_name = get_attr_string(&field.attrs, "name")
-            .unwrap_or_else(|| field_ident.to_string());
+        let col_name =
+            get_attr_string(&field.attrs, "name").unwrap_or_else(|| field_ident.to_string());
 
         Some(quote! {
             #field_ident: row.get(#col_name)
@@ -107,6 +106,49 @@ fn gen_from_row_impl(ast: &DeriveInput) -> TokenStream {
     }
 }
 
+fn has_attr(attrs: &[syn::Attribute], attr_ident: &str) -> bool {
+    attrs.iter().any(|attr| attr.path().is_ident(attr_ident))
+}
+
+fn gen_insertable_impl(ast: &DeriveInput) -> TokenStream {
+    let struct_name = &ast.ident;
+    let fields = get_struct_fields(ast);
+
+    let insert_fields: Vec<&Field> = fields
+        .into_iter()
+        .filter(|f| !has_attr(&f.attrs, "auto_increment") && !has_attr(&f.attrs, "skip_insert"))
+        .collect();
+
+    let col_names = insert_fields.iter().filter_map(|f| {
+        let ident = f.ident.as_ref()?;
+        let col_name = get_attr_string(&f.attrs, "name").unwrap_or_else(|| ident.to_string());
+        Some(quote! { #col_name })
+    });
+
+    let bind_stmts = insert_fields.iter().filter_map(|f| {
+        let ident = f.ident.as_ref()?;
+        Some(quote! {
+            qb.push("", Some(self.#ident.clone()));
+        })
+    });
+
+    quote! {
+        #[cfg(feature = "postgres")]
+        impl beatrix_core::relational::insert::Insertable<beatrix_core::sqlx::Postgres> for #struct_name {
+            fn insert_columns() -> Vec<&'static str> {
+                vec![#(#col_names),*]
+            }
+
+            fn bind_insert_values(
+                &self,
+                qb: &mut beatrix_core::relational::query::QueryBuilder<beatrix_core::sqlx::Postgres>,
+            ) {
+                #(#bind_stmts)*
+            }
+        }
+    }
+}
+
 // --- 3. The Main Macro Entry Point ---
 
 pub fn impl_relational_model(ast: &DeriveInput) -> TokenStream {
@@ -116,10 +158,9 @@ pub fn impl_relational_model(ast: &DeriveInput) -> TokenStream {
     let field_methods = gen_field_methods(ast, &table_name);
     let trait_columns_method = gen_trait_columns_method(ast);
     let from_row_impl = gen_from_row_impl(ast);
+    let insertable_impl = gen_insertable_impl(ast);
 
     quote! {
-        use beatrix_core::relational::select::SelectType;
-
         impl beatrix_core::relational::table::Table for #struct_name {
             fn table_details() -> beatrix_core::relational::table::TableDetails {
                 beatrix_core::relational::table::TableDetails {
@@ -135,7 +176,7 @@ pub fn impl_relational_model(ast: &DeriveInput) -> TokenStream {
             where
                 Self: Sized,
             {
-                beatrix_core::relational::select::Select::new(Self::columns(), vec![Self::table_details()])
+                <beatrix_core::relational::select::Select<Self, DB> as beatrix_core::relational::select::SelectType<DB>>::new(Self::columns(), vec![Self::table_details()])
             }
         }
 
@@ -145,6 +186,7 @@ pub fn impl_relational_model(ast: &DeriveInput) -> TokenStream {
         }
 
         #from_row_impl
+        #insertable_impl
     }
 }
 
@@ -183,8 +225,10 @@ mod tests {
         // Optional: Assert that specific strings exist in the output
         // Should generate generic SelectBuilder with Postgres as default DB
         let output = expanded_string.clone();
-        assert!(output.contains("type SelectBuilder") && output.contains("Select"),
-            "Generated output should contain SelectBuilder and Select");
+        assert!(
+            output.contains("type SelectBuilder") && output.contains("Select"),
+            "Generated output should contain SelectBuilder and Select"
+        );
         assert!(expanded_string.contains(r#"name : "users" . to_string ()"#));
     }
 }

@@ -47,6 +47,15 @@ macro_rules! impl_comparison_for_column {
                         not: false,
                     }
                 }
+
+                pub fn not_between(self, lower: $t, upper: $t) -> $crate::relational::filters::BetweenFilter<$t, $t> {
+                    $crate::relational::filters::BetweenFilter {
+                        column: self,
+                        lower,
+                        upper,
+                        not: true,
+                    }
+                }
             }
         )*
     };
@@ -56,22 +65,40 @@ macro_rules! impl_comparison_for_column {
 macro_rules! impl_column_for_characters {
     ($($t:ty),*) => {
         $(
-            impl Column<$t> {
-                pub fn like(self, other: $t) -> $crate::relational::filters::Filters<$t, $t> {
+            impl $crate::relational::column::Column<$t> {
+                pub fn like(self, other: impl Into<$t>) -> $crate::relational::filters::Filters<$t, $t> {
                     $crate::relational::filters::Filters {
                         column: self,
                         not: false,
-                        value: other,
-                        expression: Expression::Like,
+                        value: other.into(),
+                        expression: $crate::relational::filters::Expression::Like,
                     }
                 }
 
-                pub fn not_like(self, other: $t) -> $crate::relational::filters::Filters<$t, $t> {
+                pub fn not_like(self, other: impl Into<$t>) -> $crate::relational::filters::Filters<$t, $t> {
                     $crate::relational::filters::Filters {
                         column: self,
-                        not: true,
-                        value: other,
-                        expression: Expression::NotLike,
+                        not: false,
+                        value: other.into(),
+                        expression: $crate::relational::filters::Expression::NotLike,
+                    }
+                }
+
+                pub fn ilike(self, other: impl Into<$t>) -> $crate::relational::filters::Filters<$t, $t> {
+                    $crate::relational::filters::Filters {
+                        column: self,
+                        not: false,
+                        value: other.into(),
+                        expression: $crate::relational::filters::Expression::Ilike,
+                    }
+                }
+
+                pub fn not_ilike(self, other: impl Into<$t>) -> $crate::relational::filters::Filters<$t, $t> {
+                    $crate::relational::filters::Filters {
+                        column: self,
+                        not: false,
+                        value: other.into(),
+                        expression: $crate::relational::filters::Expression::NotIlike,
                     }
                 }
             }

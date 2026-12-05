@@ -1,13 +1,16 @@
-use std::collections::HashMap;
 use std::ops::Not;
 use std::str::FromStr;
 
 use beatrix::relational::db::Database;
 use beatrix::relational::table::Table;
 use beatrix::relational::Postgres;
-use beatrix::sqlx;
 use beatrix::sqlx::types::chrono::NaiveDateTime;
 use beatrix_macro::RelationalModel;
+
+fn test_db_url() -> String {
+    std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:asdqwe@localhost:5432/beatrix".to_string())
+}
 
 #[derive(Debug, Clone, RelationalModel, PartialEq, Eq)]
 struct User {
@@ -22,9 +25,7 @@ struct User {
 
 #[tokio::test]
 pub async fn date_filters() {
-    let db = Postgres::new("postgres://postgres:asdqwe@localhost/beatrix", None)
-        .await
-        .unwrap();
+    let db = Postgres::new(&test_db_url(), None).await.unwrap();
 
     let users = User::select()
         .filter(
@@ -53,9 +54,7 @@ pub async fn date_filters() {
 
 #[tokio::test]
 pub async fn date_between_filters() {
-    let db = Postgres::new("postgres://postgres:asdqwe@localhost/beatrix", None)
-        .await
-        .unwrap();
+    let db = Postgres::new(&test_db_url(), None).await.unwrap();
 
     let users = User::select()
         .filter(
@@ -87,9 +86,7 @@ pub async fn date_between_filters() {
 
 #[tokio::test]
 pub async fn date_not_between_filters() {
-    let db = Postgres::new("postgres://postgres:asdqwe@localhost/beatrix", None)
-        .await
-        .unwrap();
+    let db = Postgres::new(&test_db_url(), None).await.unwrap();
 
     let users = User::select()
         .filter(

@@ -5,6 +5,11 @@ use beatrix::relational::table::Table;
 use beatrix::relational::Postgres;
 use beatrix_macro::RelationalModel;
 
+fn test_db_url() -> String {
+    std::env::var("DATABASE_URL")
+        .unwrap_or_else(|_| "postgres://postgres:asdqwe@localhost:5432/beatrix".to_string())
+}
+
 #[test]
 pub fn test_default_name() {
     #[derive(Debug, Clone, RelationalModel)]
@@ -76,9 +81,7 @@ struct User {
 
 #[tokio::test]
 pub async fn test_fetch_all() {
-    let db = Postgres::new("postgres://postgres:asdqwe@localhost/beatrix", None)
-        .await
-        .unwrap();
+    let db = Postgres::new(&test_db_url(), None).await.unwrap();
 
     let user: Vec<User> = User::select().fetch_all::<User, _>(&db).await.unwrap();
 
@@ -96,9 +99,7 @@ pub async fn test_fetch_all() {
 
 #[tokio::test]
 pub async fn test_fetch_one() {
-    let db = Postgres::new("postgres://postgres:asdqwe@localhost/beatrix", None)
-        .await
-        .unwrap();
+    let db = Postgres::new(&test_db_url(), None).await.unwrap();
 
     let user: User = User::select().fetch_one::<User, _>(&db).await.unwrap();
 
@@ -116,9 +117,7 @@ pub async fn test_fetch_one() {
 
 #[tokio::test]
 pub async fn test_eq_filters() {
-    let db = Postgres::new("postgres://postgres:asdqwe@localhost/beatrix", None)
-        .await
-        .unwrap();
+    let db = Postgres::new(&test_db_url(), None).await.unwrap();
 
     // TODO: Fix filter implementation to work with Column<()>
     let user: User = User::select()
@@ -140,9 +139,7 @@ pub async fn test_eq_filters() {
 
 #[tokio::test]
 pub async fn test_and_or_filters() {
-    let db = Postgres::new("postgres://postgres:asdqwe@localhost/beatrix", None)
-        .await
-        .unwrap();
+    let db = Postgres::new(&test_db_url(), None).await.unwrap();
 
     let user: Vec<User> = User::select()
         .filter(
@@ -161,9 +158,7 @@ pub async fn test_and_or_filters() {
 
 #[tokio::test]
 pub async fn test_like_filters() {
-    let db = Postgres::new("postgres://postgres:asdqwe@localhost/beatrix", None)
-        .await
-        .unwrap();
+    let db = Postgres::new(&test_db_url(), None).await.unwrap();
 
     let user: Vec<User> = User::select()
         .filter(User::email().like("%@live.com".to_string()).boxed())

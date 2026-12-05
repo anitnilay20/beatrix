@@ -10,9 +10,7 @@ pub async fn db() -> Database {
     let db_host = std::env::var("DB_HOST").expect("No DB_HOST url set");
     let db_name = std::env::var("DB_NAME").expect("NO DB_NAME set");
 
-    let client = Client::with_uri_str(&db_host)
-        .await
-        .unwrap();
+    let client = Client::with_uri_str(&db_host).await.unwrap();
     client.database(&db_name)
 }
 
