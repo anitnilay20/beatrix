@@ -27,11 +27,22 @@ echo "==> Resetting and seeding test database..."
 docker exec -i "${CONTAINER_NAME}" psql -U postgres -d beatrix -c 'DROP TABLE IF EXISTS public."user" CASCADE;' >/dev/null
 docker exec -i "${CONTAINER_NAME}" psql -U postgres -d beatrix < tests/rdms/postgres/setup.sql >/dev/null
 
+echo "==> Checking formatting..."
+cargo fmt --all -- --check
+
 echo "==> Running Clippy..."
 cargo clippy -p beatrix_core -p beatrix_macro -p beatrix_helpers -p beatrix_cli --features "postgres,chrono" -- -D warnings
 
-echo "==> Running unit tests..."
+echo "==> Checking feature matrix (postgres without chrono)..."
+cargo check -p beatrix --no-default-features --features postgres
+
+echo "==> Building Rustdoc..."
+RUSTDOCFLAGS="-D warnings" cargo doc -p beatrix -p beatrix_core -p beatrix_macro -p beatrix_helpers --no-deps --features "postgres,chrono"
+RUSTDOCFLAGS="-D warnings" cargo doc -p beatrix_cli --no-deps
+
+echo "==> Running unit & macro tests..."
 cargo test -p beatrix_core --features "postgres,chrono"
+cargo test -p beatrix_macro --lib
 cargo test -p beatrix_cli
 
 echo "==> Running PostgreSQL integration tests..."

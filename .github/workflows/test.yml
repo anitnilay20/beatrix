@@ -50,11 +50,11 @@ jobs:
       - name: Seed test database
         run: PGPASSWORD=asdqwe psql -h localhost -U postgres -d beatrix -f tests/rdms/postgres/setup.sql
 
-      - name: Run beatrix_core unit tests
-        run: cargo test -p beatrix_core --features "postgres,chrono"
-
-      - name: Run beatrix_cli build & tests
-        run: cargo test -p beatrix_cli
+      - name: Run unit & macro tests
+        run: |
+          cargo test -p beatrix_core --features "postgres,chrono"
+          cargo test -p beatrix_macro --lib
+          cargo test -p beatrix_cli
 
       - name: Run PostgreSQL integration tests
         run: cargo test --features "postgres,chrono" --test table-macro --test date-time --test postgres-features -p beatrix -- --test-threads=1

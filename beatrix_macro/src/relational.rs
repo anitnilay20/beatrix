@@ -222,12 +222,12 @@ mod tests {
         println!("{}", expanded_string);
         println!("======================");
 
-        // Optional: Assert that specific strings exist in the output
-        // Should generate generic SelectBuilder with Postgres as default DB
         let output = expanded_string.clone();
         assert!(
-            output.contains("type SelectBuilder") && output.contains("Select"),
-            "Generated output should contain SelectBuilder and Select"
+            output.contains("Select")
+                && output.contains("Insertable")
+                && output.contains("FromRow"),
+            "Generated output should contain Select, Insertable, and FromRow"
         );
         assert!(expanded_string.contains(r#"name : "users" . to_string ()"#));
     }

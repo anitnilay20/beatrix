@@ -1,3 +1,5 @@
+//! Beatrix CLI for creating, applying, rolling back, and inspecting PostgreSQL migrations.
+
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};

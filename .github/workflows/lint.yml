@@ -15,7 +15,7 @@ env:
 
 jobs:
   lint:
-    name: Format & Clippy
+    name: Format, Clippy & Rustdoc
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -34,3 +34,13 @@ jobs:
 
       - name: Run Clippy
         run: cargo clippy -p beatrix_core -p beatrix_macro -p beatrix_helpers -p beatrix_cli --features "postgres,chrono" -- -D warnings
+
+      - name: Check feature matrix (postgres without chrono)
+        run: cargo check -p beatrix --no-default-features --features postgres
+
+      - name: Build Rustdoc
+        env:
+          RUSTDOCFLAGS: "-D warnings"
+        run: |
+          cargo doc -p beatrix -p beatrix_core -p beatrix_macro -p beatrix_helpers --no-deps --features "postgres,chrono"
+          cargo doc -p beatrix_cli --no-deps
