@@ -76,6 +76,11 @@ impl PostgresTransaction {
         })
     }
 
+    /// Returns `true` if `commit` or `rollback` has already been called on this transaction.
+    pub async fn is_completed(&self) -> bool {
+        self.inner.lock().await.is_none()
+    }
+
     /// Commits the transaction.
     pub async fn commit(self) -> Result<(), BeatrixError> {
         let tx = {

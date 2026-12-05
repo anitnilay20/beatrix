@@ -126,6 +126,11 @@ impl<T: Send + Sync, Backend: sqlx::Database> Insert<T, Backend> {
                 "INSERT query requires at least one column and one row".into(),
             ));
         }
+        if self.rows.iter().any(|r| r.len() != self.columns.len()) {
+            return Err(BeatrixError::ValidationError(
+                "INSERT row length does not match column count".into(),
+            ));
+        }
 
         let open = db.backtick_open();
         let close = db.backtick_close();

@@ -164,43 +164,74 @@ impl AggregateExpr {
     }
 
     pub fn expr_sql<DB: Database>(&self, db: &DB) -> String {
-        if let Some(custom) = &self.custom_sql {
-            return custom.clone();
-        }
-        let base = match self.func {
-            AggregateFunc::RowNumber | AggregateFunc::Rank | AggregateFunc::DenseRank => {
-                format!("{}()", self.func.sql_name())
-            }
-            AggregateFunc::CountDistinct => {
-                format!(
-                    "COUNT(DISTINCT {}{}{}.{}{}{})",
-                    db.backtick_open(),
-                    self.table_name,
-                    db.backtick_close(),
-                    db.backtick_open(),
-                    self.column_name,
-                    db.backtick_close()
-                )
-            }
-            _ => {
-                if self.column_name == "*" {
-                    format!("{}(*)", self.func.sql_name())
-                } else {
+        self.expr_sql_with_quotes(db.backtick_open(), db.backtick_close())
+    }
+
+    pub fn expr_sql_with_quotes(&self, open: &str, close: &str) -> String {
+        let base = if let Some(custom) = &self.custom_sql {
+            custom.clone()
+        } else {
+            match self.func {
+                AggregateFunc::RowNumber | AggregateFunc::Rank | AggregateFunc::DenseRank => {
+                    format!("{}()", self.func.sql_name())
+                }
+                AggregateFunc::CountDistinct => {
                     format!(
-                        "{}({}{}{}.{}{}{})",
-                        self.func.sql_name(),
-                        db.backtick_open(),
-                        self.table_name,
-                        db.backtick_close(),
-                        db.backtick_open(),
-                        self.column_name,
-                        db.backtick_close()
+                        "COUNT(DISTINCT {}{}{}.{}{}{})",
+                        open, self.table_name, close, open, self.column_name, close
                     )
+                }
+                _ => {
+                    if self.column_name == "*" {
+                        format!("{}(*)", self.func.sql_name())
+                    } else {
+                        format!(
+                            "{}({}{}{}.{}{}{})",
+                            self.func.sql_name(),
+                            open,
+                            self.table_name,
+                            close,
+                            open,
+                            self.column_name,
+                            close
+                        )
+                    }
                 }
             }
         };
         if let Some(win) = &self.window {
-            format!("{} {}", base, win.to_sql(db))
+            let mut parts = Vec::new();
+            if !win.partition_by.is_empty() {
+                let pcols: Vec<String> = win
+                    .partition_by
+                    .iter()
+                    .map(|(t, c)| format!("{}{}{}.{}{}{}", open, t, close, open, c, close))
+                    .collect();
+                parts.push(format!("PARTITION BY {}", pcols.join(", ")));
+            }
+            if !win.order_by.is_empty() {
+                let ocols: Vec<String> = win
+                    .order_by
+                    .iter()
+                    .map(|o| {
+                        let dir = match o.direction {
+                            super::order::OrderDirection::Asc => "ASC",
+                            super::order::OrderDirection::Desc => "DESC",
+                        };
+                        let nulls = match o.nulls {
+                            Some(super::order::NullsOrder::First) => " NULLS FIRST",
+                            Some(super::order::NullsOrder::Last) => " NULLS LAST",
+                            None => "",
+                        };
+                        format!(
+                            "{}{}{}.{}{}{} {}{}",
+                            open, o.table_name, close, open, o.column_name, close, dir, nulls
+                        )
+                    })
+                    .collect();
+                parts.push(format!("ORDER BY {}", ocols.join(", ")));
+            }
+            format!("{} OVER ({})", base, parts.join(" "))
         } else {
             base
         }
@@ -213,7 +244,7 @@ impl AggregateExpr {
                 "{} AS {}{}{}",
                 expr,
                 db.backtick_open(),
-                alias,
+                super::helpers::escape_ident(alias),
                 db.backtick_close()
             )
         } else {
@@ -277,19 +308,7 @@ where
 {
     fn add_to_query(&self, query_builder: &mut QueryBuilder<DB>) {
         use super::sql::Sql;
-        let agg_sql = match self.expr.func {
-            AggregateFunc::CountDistinct => format!(
-                "COUNT(DISTINCT \"{}\".\"{}\")",
-                self.expr.table_name, self.expr.column_name
-            ),
-            _ if self.expr.column_name == "*" => format!("{}(*)", self.expr.func.sql_name()),
-            _ => format!(
-                "{}(\"{}\".\"{}\")",
-                self.expr.func.sql_name(),
-                self.expr.table_name,
-                self.expr.column_name
-            ),
-        };
+        let agg_sql = self.expr.expr_sql_with_quotes("\"", "\"");
         query_builder.push(
             &format!("{} {} ", agg_sql, self.op.to_sql()),
             Some(self.value.clone()),

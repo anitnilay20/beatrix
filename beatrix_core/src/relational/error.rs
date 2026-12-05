@@ -46,8 +46,12 @@ pub enum BeatrixError {
     #[error("Expected at most one row, but multiple rows were returned")]
     MultipleRowsFound,
 
-    #[error("Database connection error: {0}")]
-    ConnectionError(String),
+    #[error("Database connection error: {message}")]
+    ConnectionError {
+        message: String,
+        #[source]
+        source: Option<Box<dyn std::error::Error + Send + Sync>>,
+    },
 
     #[error("Connection pool acquire timed out: {0}")]
     PoolTimeout(String),
@@ -138,10 +142,14 @@ impl BeatrixError {
 /// Parses PostgreSQL `DETAIL: Key (col)=(val) already exists.` strings to extract column and value.
 fn parse_unique_detail(detail: &str) -> (Option<String>, Option<String>) {
     // Example: "Key (email)=(john@example.com) already exists."
+    // or "Key (tag)=(a)b) already exists."
     if let Some(after_key) = detail.strip_prefix("Key (") {
         if let Some((col_part, rest)) = after_key.split_once(")=(") {
-            if let Some((val_part, _)) = rest.split_once(')') {
-                return (Some(col_part.to_string()), Some(val_part.to_string()));
+            let val_part = rest
+                .strip_suffix(") already exists.")
+                .or_else(|| rest.rsplit_once(')').map(|(v, _)| v));
+            if let Some(val) = val_part {
+                return (Some(col_part.to_string()), Some(val.to_string()));
             }
         }
     }
@@ -156,8 +164,14 @@ impl From<sqlx::Error> for BeatrixError {
                 BeatrixError::PoolTimeout("Timed out waiting for a connection from the pool".into())
             }
             sqlx::Error::PoolClosed => BeatrixError::PoolClosed,
-            sqlx::Error::Io(e) => BeatrixError::ConnectionError(e.to_string()),
-            sqlx::Error::Tls(e) => BeatrixError::ConnectionError(e.to_string()),
+            sqlx::Error::Io(e) => BeatrixError::ConnectionError {
+                message: e.to_string(),
+                source: Some(Box::new(e)),
+            },
+            sqlx::Error::Tls(e) => BeatrixError::ConnectionError {
+                message: e.to_string(),
+                source: Some(e),
+            },
             sqlx::Error::Database(db_err) => {
                 let code = db_err.code().map(|c| c.to_string());
                 let table = db_err.table().map(|t| t.to_string());
@@ -221,6 +235,10 @@ mod tests {
         let (col, val) = parse_unique_detail("Key (email)=(john@example.com) already exists.");
         assert_eq!(col.as_deref(), Some("email"));
         assert_eq!(val.as_deref(), Some("john@example.com"));
+
+        let (col2, val2) = parse_unique_detail("Key (tag)=(a)b) already exists.");
+        assert_eq!(col2.as_deref(), Some("tag"));
+        assert_eq!(val2.as_deref(), Some("a)b"));
     }
 
     #[test]

@@ -63,4 +63,24 @@ impl<DB: sqlx::Database> QueryBuilder<DB> {
         }
         out
     }
+
+    /// Materializes the query into a `$N`-parameterized SQL string and owned `DB::Arguments`
+    /// for incremental streaming.
+    pub fn to_sql_and_args(&self) -> (String, DB::Arguments<'static>)
+    where
+        DB::Arguments<'static>: Default,
+    {
+        let mut sql_out = self.query.clone();
+        let mut args = DB::Arguments::<'static>::default();
+        let mut param_idx = 1usize;
+        for (fragment, val) in &self.filter {
+            sql_out.push_str(fragment);
+            if let Some(bindable) = val {
+                sql_out.push_str(&format!("${}", param_idx));
+                param_idx += 1;
+                bindable.add_to_args(&mut args);
+            }
+        }
+        (sql_out, args)
+    }
 }

@@ -98,6 +98,7 @@ pub async fn date_not_between_filters() {
                 .not()
                 .into(),
         )
+        .order_by(User::id().asc())
         .fetch_all::<User, _>(&db)
         .await
         .unwrap();

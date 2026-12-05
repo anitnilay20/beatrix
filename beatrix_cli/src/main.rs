@@ -24,27 +24,62 @@ fn print_usage() {
     );
 }
 
-fn parse_flag(args: &[String], flag: &str) -> Option<String> {
-    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+fn parse_flag(args: &[String], flag: &str) -> Result<Option<String>, String> {
+    if let Some(pos) = args.iter().position(|a| a == flag) {
+        let val = args
+            .get(pos + 1)
+            .filter(|v| !v.starts_with("--"))
+            .ok_or_else(|| format!("Option '{}' requires a value", flag))?;
+        Ok(Some(val.clone()))
+    } else {
+        Ok(None)
+    }
 }
 
-fn migrations_dir(args: &[String]) -> PathBuf {
-    parse_flag(args, "--dir")
+fn migrations_dir(args: &[String]) -> Result<PathBuf, String> {
+    Ok(parse_flag(args, "--dir")?
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("migrations"))
+        .unwrap_or_else(|| PathBuf::from("migrations")))
 }
 
 fn database_url(args: &[String]) -> Result<String, String> {
-    parse_flag(args, "--database-url")
-        .or_else(|| env::var("DATABASE_URL").ok())
-        .ok_or_else(|| {
-            "DATABASE_URL is not set. Pass --database-url <url> or set DATABASE_URL.".to_string()
-        })
+    if let Some(url) = parse_flag(args, "--database-url")? {
+        return Ok(url);
+    }
+    env::var("DATABASE_URL").map_err(|_| {
+        "DATABASE_URL is not set. Pass --database-url <url> or set DATABASE_URL.".to_string()
+    })
+}
+
+fn next_available_version(dir: &Path, base: i64) -> Result<i64, String> {
+    let mut existing = std::collections::HashSet::new();
+    for entry in
+        fs::read_dir(dir).map_err(|e| format!("Failed to read {}: {}", dir.display(), e))?
+    {
+        let entry = entry.map_err(|e| format!("Dir entry error: {}", e))?;
+        if let Some(name) = entry.file_name().to_str() {
+            if let Some((ver_str, _)) = name.split_once('_') {
+                if let Ok(v) = ver_str.parse::<i64>() {
+                    existing.insert(v);
+                }
+            }
+        }
+    }
+    let mut version = base;
+    while existing.contains(&version) {
+        version += 1;
+    }
+    Ok(version)
 }
 
 fn cmd_create(name: &str, dir: &Path) -> Result<(), String> {
     fs::create_dir_all(dir).map_err(|e| format!("Failed to create {}: {}", dir.display(), e))?;
-    let version = chrono::Utc::now().format("%Y%m%d%H%M%S").to_string();
+    let base_version: i64 = chrono::Utc::now()
+        .format("%Y%m%d%H%M%S")
+        .to_string()
+        .parse()
+        .map_err(|e| format!("Failed to format version: {}", e))?;
+    let version = next_available_version(dir, base_version)?;
     let sanitized: String = name
         .chars()
         .map(|c| {
@@ -82,7 +117,7 @@ async fn run() -> Result<(), String> {
     }
 
     let sub = args[1].as_str();
-    let dir = migrations_dir(&args);
+    let dir = migrations_dir(&args)?;
 
     match sub {
         "create" => {

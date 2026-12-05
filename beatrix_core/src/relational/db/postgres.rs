@@ -31,18 +31,13 @@ impl Postgres {
         connection_string: &str,
         config: PoolConfig,
     ) -> Result<Self, BeatrixError> {
-        let mut opts = PgPoolOptions::new()
+        let opts = PgPoolOptions::new()
             .min_connections(config.min_connections)
             .max_connections(config.max_connections)
             .acquire_timeout(config.acquire_timeout)
-            .test_before_acquire(config.test_before_acquire);
-
-        if let Some(idle) = config.idle_timeout {
-            opts = opts.idle_timeout(idle);
-        }
-        if let Some(lifetime) = config.max_lifetime {
-            opts = opts.max_lifetime(lifetime);
-        }
+            .test_before_acquire(config.test_before_acquire)
+            .idle_timeout(config.idle_timeout)
+            .max_lifetime(config.max_lifetime);
 
         let pool = opts
             .connect(connection_string)
@@ -108,39 +103,28 @@ impl Postgres {
         build_sqlx_query(query_builder)
     }
 
-    /// Streams rows asynchronously from a query.
+    /// Streams rows incrementally from PostgreSQL.
     pub fn stream<'a, T>(
         &'a self,
         query_builder: &'a QueryBuilder<sqlx::Postgres>,
     ) -> Pin<Box<dyn Stream<Item = Result<T, BeatrixError>> + Send + 'a>>
     where
-        T: Send + Unpin + for<'r> FromRow<'r, sqlx::postgres::PgRow> + 'a,
+        T: Send + Unpin + for<'r> FromRow<'r, sqlx::postgres::PgRow> + 'static,
     {
-        Box::pin(async_stream_query(&self.pool, query_builder))
+        let (sql, args) = query_builder.to_sql_and_args();
+        Box::pin(async_stream_query(self.pool.clone(), sql, args))
     }
 
-    /// Streams rows asynchronously from an owned `QueryBuilder`.
+    /// Streams rows incrementally from an owned `QueryBuilder`.
     pub fn stream_owned<'a, T>(
         &'a self,
         query_builder: QueryBuilder<sqlx::Postgres>,
     ) -> Pin<Box<dyn Stream<Item = Result<T, BeatrixError>> + Send + 'a>>
     where
-        T: Send + Unpin + for<'r> FromRow<'r, sqlx::postgres::PgRow> + 'a,
+        T: Send + Unpin + for<'r> FromRow<'r, sqlx::postgres::PgRow> + 'static,
     {
-        let pool = &self.pool;
-        let rows_future = async move {
-            let mut qb = build_sqlx_query(&query_builder);
-            qb.build_query_as::<T>()
-                .fetch_all(pool)
-                .await
-                .map_err(BeatrixError::from)
-        };
-        Box::pin(
-            futures::stream::once(rows_future).flat_map(|res| match res {
-                Ok(items) => futures::stream::iter(items.into_iter().map(Ok)).boxed(),
-                Err(e) => futures::stream::once(async move { Err(e) }).boxed(),
-            }),
-        )
+        let (sql, args) = query_builder.to_sql_and_args();
+        Box::pin(async_stream_query(self.pool.clone(), sql, args))
     }
 
     /// Begins a new PostgreSQL transaction.
@@ -168,11 +152,15 @@ impl Postgres {
         let tx = self.begin().await?;
         match f(tx.clone()).await {
             Ok(val) => {
-                tx.commit().await?;
+                if !tx.is_completed().await {
+                    tx.commit().await?;
+                }
                 Ok(val)
             }
             Err(err) => {
-                let _ = tx.rollback().await;
+                if !tx.is_completed().await {
+                    let _ = tx.rollback().await;
+                }
                 Err(err)
             }
         }
@@ -192,18 +180,27 @@ impl Postgres {
         loop {
             let tx = self.begin().await?;
             match f(tx.clone()).await {
-                Ok(val) => match tx.commit().await {
-                    Ok(()) => return Ok(val),
-                    Err(err) if err.is_retryable() && attempt < max_retries => {
-                        attempt += 1;
-                        tokio::time::sleep(Duration::from_millis(25 * 2u64.pow(attempt.min(6))))
-                            .await;
-                        continue;
+                Ok(val) => {
+                    if tx.is_completed().await {
+                        return Ok(val);
                     }
-                    Err(err) => return Err(err),
-                },
+                    match tx.commit().await {
+                        Ok(()) => return Ok(val),
+                        Err(err) if err.is_retryable() && attempt < max_retries => {
+                            attempt += 1;
+                            tokio::time::sleep(Duration::from_millis(
+                                25 * 2u64.pow(attempt.min(6)),
+                            ))
+                            .await;
+                            continue;
+                        }
+                        Err(err) => return Err(err),
+                    }
+                }
                 Err(err) => {
-                    let _ = tx.rollback().await;
+                    if !tx.is_completed().await {
+                        let _ = tx.rollback().await;
+                    }
                     if err.is_retryable() && attempt < max_retries {
                         attempt += 1;
                         tokio::time::sleep(Duration::from_millis(25 * 2u64.pow(attempt.min(6))))
@@ -241,24 +238,25 @@ pub(crate) fn build_sqlx_query<'a>(
     qb
 }
 
-fn async_stream_query<'a, T>(
-    pool: &'a PgPool,
-    query_builder: &'a QueryBuilder<sqlx::Postgres>,
-) -> impl Stream<Item = Result<T, BeatrixError>> + Send + 'a
+fn async_stream_query<T>(
+    pool: PgPool,
+    sql: String,
+    args: sqlx::postgres::PgArguments,
+) -> impl Stream<Item = Result<T, BeatrixError>> + Send
 where
-    T: Send + Unpin + for<'r> FromRow<'r, sqlx::postgres::PgRow> + 'a,
+    T: Send + Unpin + for<'r> FromRow<'r, sqlx::postgres::PgRow> + 'static,
 {
-    let rows_future = async move {
-        let mut qb = build_sqlx_query(query_builder);
-        qb.build_query_as::<T>()
-            .fetch_all(pool)
-            .await
-            .map_err(BeatrixError::from)
-    };
-
-    futures::stream::once(rows_future).flat_map(|res| match res {
-        Ok(items) => futures::stream::iter(items.into_iter().map(Ok)).boxed(),
-        Err(e) => futures::stream::once(async move { Err(e) }).boxed(),
+    let (tx, rx) = tokio::sync::mpsc::channel(32);
+    tokio::spawn(async move {
+        let mut rows = sqlx::query_as_with::<_, T, _>(&sql, args).fetch(&pool);
+        while let Some(item) = rows.next().await {
+            if tx.send(item.map_err(BeatrixError::from)).await.is_err() {
+                break;
+            }
+        }
+    });
+    futures::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
     })
 }
 

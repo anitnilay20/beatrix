@@ -106,18 +106,13 @@ pub struct PostgresPool {
 impl PostgresPool {
     /// Creates a new `PostgresPool` connected to `connection_string` with `config`.
     pub async fn new(connection_string: &str, config: PoolConfig) -> Result<Self, BeatrixError> {
-        let mut opts = PgPoolOptions::new()
+        let opts = PgPoolOptions::new()
             .min_connections(config.min_connections)
             .max_connections(config.max_connections)
             .acquire_timeout(config.acquire_timeout)
-            .test_before_acquire(config.test_before_acquire);
-
-        if let Some(idle) = config.idle_timeout {
-            opts = opts.idle_timeout(idle);
-        }
-        if let Some(lifetime) = config.max_lifetime {
-            opts = opts.max_lifetime(lifetime);
-        }
+            .test_before_acquire(config.test_before_acquire)
+            .idle_timeout(config.idle_timeout)
+            .max_lifetime(config.max_lifetime);
 
         let pool = opts
             .connect(connection_string)
@@ -143,11 +138,20 @@ impl PostgresPool {
         .await
     }
 
-    /// Wraps an existing `sqlx::PgPool` in a `PostgresPool`.
+    /// Wraps an existing `sqlx::PgPool` in a `PostgresPool`, preserving its options.
     pub fn from_pool(pool: PgPool) -> Self {
+        let opts = pool.options();
+        let config = PoolConfig {
+            min_connections: opts.get_min_connections(),
+            max_connections: opts.get_max_connections(),
+            acquire_timeout: opts.get_acquire_timeout(),
+            idle_timeout: opts.get_idle_timeout(),
+            max_lifetime: opts.get_max_lifetime(),
+            test_before_acquire: opts.get_test_before_acquire(),
+        };
         Self {
             pool,
-            config: PoolConfig::default(),
+            config,
             metrics: Arc::new(PoolMetrics::default()),
         }
     }

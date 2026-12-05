@@ -52,5 +52,5 @@ pub use filters::not;
 pub use pool::PostgresPool as BeatrixPool;
 pub use pool::{PoolConfig, PoolMetricsSnapshot, PostgresPool};
 pub use subquery::{exists, not_exists};
-pub use tenant::{BeatrixModel, TenantScope};
+pub use tenant::{BeatrixModel, TenantScope, TenantSelect};
 pub use transaction::{IsolationLevel, PostgresTransaction, Savepoint};

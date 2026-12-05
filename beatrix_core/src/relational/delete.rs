@@ -29,6 +29,7 @@ impl<T: Send + Sync, Backend: sqlx::Database> Delete<T, Backend> {
     }
 
     /// Enables cascade handling (uses `TRUNCATE ... CASCADE` when deleting all rows without a `WHERE` clause).
+    /// Note: PostgreSQL `TRUNCATE` does not report a deleted row count (`execute` returns `0`).
     pub fn cascade(mut self) -> Self {
         self.cascade = true;
         self
@@ -73,17 +74,27 @@ impl<T: Send + Sync, Backend: sqlx::Database> Delete<T, Backend> {
         self
     }
 
-    pub fn to_sql<Db: Database<Backend = Backend>>(&self, db: &Db) -> QueryBuilder<Backend> {
+    pub fn to_sql<Db: Database<Backend = Backend>>(
+        &self,
+        db: &Db,
+    ) -> Result<QueryBuilder<Backend>, BeatrixError> {
         let open = db.backtick_open();
         let close = db.backtick_close();
         let tbl = self.table.table_name();
+        let is_truncate = self.soft_delete_col.is_none() && self.cascade && self.filter.is_none();
+
+        if is_truncate && self.returning.is_some() {
+            return Err(BeatrixError::ValidationError(
+                "TRUNCATE ... CASCADE does not support RETURNING in PostgreSQL".into(),
+            ));
+        }
 
         let mut qb = if let Some(col) = &self.soft_delete_col {
             QueryBuilder::new(format!(
                 "UPDATE {}{}{} SET {}{}{} = NOW()",
                 open, tbl, close, open, col, close
             ))
-        } else if self.cascade && self.filter.is_none() {
+        } else if is_truncate {
             QueryBuilder::new(format!("TRUNCATE TABLE {}{}{} CASCADE", open, tbl, close))
         } else {
             QueryBuilder::new(format!("DELETE FROM {}{}{}", open, tbl, close))
@@ -106,7 +117,7 @@ impl<T: Send + Sync, Backend: sqlx::Database> Delete<T, Backend> {
             }
         }
 
-        qb
+        Ok(qb)
     }
 
     /// Executes the `DELETE` (or soft delete) statement and returns the affected row count.
@@ -114,7 +125,7 @@ impl<T: Send + Sync, Backend: sqlx::Database> Delete<T, Backend> {
     where
         Db: Database<Backend = Backend> + Sync,
     {
-        let qb = self.to_sql(db);
+        let qb = self.to_sql(db)?;
         db.execute(&qb).await
     }
 
@@ -124,7 +135,7 @@ impl<T: Send + Sync, Backend: sqlx::Database> Delete<T, Backend> {
         A: Send + Unpin + for<'r> sqlx::FromRow<'r, <Backend as sqlx::Database>::Row>,
         Db: Database<Backend = Backend> + Sync,
     {
-        let qb = self.to_sql(db);
+        let qb = self.to_sql(db)?;
         db.fetch_one::<A>(&qb).await
     }
 
@@ -134,7 +145,7 @@ impl<T: Send + Sync, Backend: sqlx::Database> Delete<T, Backend> {
         A: Send + Unpin + for<'r> sqlx::FromRow<'r, <Backend as sqlx::Database>::Row>,
         Db: Database<Backend = Backend> + Sync,
     {
-        let qb = self.to_sql(db);
+        let qb = self.to_sql(db)?;
         db.fetch_all::<A>(&qb).await
     }
 }

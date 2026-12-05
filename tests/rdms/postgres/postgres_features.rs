@@ -69,6 +69,13 @@ struct JoinedAccountPost {
 }
 
 #[derive(Debug, Clone, RelationalModel, PartialEq, Eq)]
+struct JoinedAccountPostOpt {
+    username: Option<String>,
+    title: Option<String>,
+    score: Option<i32>,
+}
+
+#[derive(Debug, Clone, RelationalModel, PartialEq, Eq)]
 struct RoleStats {
     count: i64,
     total_age: i64,
@@ -302,10 +309,15 @@ async fn test_crud_types_joins_subqueries_aggregations_and_errors() {
         .unwrap();
     assert!(opt.is_none());
 
-    // Stream test (#36)
+    // Stream test (#36) - collect into Result so any decode error fails the test
     let select_stream = PgTestAccount::select().order_by(PgTestAccount::id().asc());
-    let streamed: Vec<Result<PgTestAccount, BeatrixError>> =
-        select_stream.stream::<PgTestAccount>(&db).collect().await;
+    let streamed: Vec<PgTestAccount> = select_stream
+        .stream::<PgTestAccount>(&db)
+        .collect::<Vec<Result<PgTestAccount, BeatrixError>>>()
+        .await
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
     assert_eq!(streamed.len(), 3);
 
     // 7. JOINs (#6)
@@ -324,44 +336,54 @@ async fn test_crud_types_joins_subqueries_aggregations_and_errors() {
     assert_eq!(joined[0].username, "alice");
     assert_eq!(joined[0].score, 100);
 
-    // LEFT / RIGHT / FULL OUTER JOINs (#6)
-    let left_joined: Vec<JoinedAccountPost> = PgTestAccount::select()
+    // LEFT / RIGHT / FULL OUTER JOINs (#6) - verify unmatched account (`charlie`) is retained
+    let left_joined: Vec<JoinedAccountPostOpt> = PgTestAccount::select()
         .select_only(vec![
             PgTestAccount::username().boxed(),
             PgTestPost::title().boxed(),
             PgTestPost::score().boxed(),
         ])
         .left_join::<PgTestPost>(PgTestAccount::id().eq_col(PgTestPost::account_id()))
-        .filter(PgTestPost::id().is_not_null().into())
+        .order_by(PgTestAccount::username().asc())
         .fetch_all(&db)
         .await
         .unwrap();
-    assert_eq!(left_joined.len(), 2);
+    assert_eq!(left_joined.len(), 3);
+    assert!(left_joined
+        .iter()
+        .any(|r| r.username.as_deref() == Some("charlie") && r.title.is_none()));
 
-    let right_joined: Vec<JoinedAccountPost> = PgTestAccount::select()
+    let right_joined: Vec<JoinedAccountPostOpt> = PgTestPost::select()
         .select_only(vec![
             PgTestAccount::username().boxed(),
             PgTestPost::title().boxed(),
             PgTestPost::score().boxed(),
         ])
-        .right_join::<PgTestPost>(PgTestAccount::id().eq_col(PgTestPost::account_id()))
+        .right_join::<PgTestAccount>(PgTestPost::account_id().eq_col(PgTestAccount::id()))
+        .order_by(PgTestAccount::username().asc())
         .fetch_all(&db)
         .await
         .unwrap();
-    assert_eq!(right_joined.len(), 2);
+    assert_eq!(right_joined.len(), 3);
+    assert!(right_joined
+        .iter()
+        .any(|r| r.username.as_deref() == Some("charlie") && r.title.is_none()));
 
-    let full_joined: Vec<JoinedAccountPost> = PgTestAccount::select()
+    let full_joined: Vec<JoinedAccountPostOpt> = PgTestAccount::select()
         .select_only(vec![
             PgTestAccount::username().boxed(),
             PgTestPost::title().boxed(),
             PgTestPost::score().boxed(),
         ])
         .full_join::<PgTestPost>(PgTestAccount::id().eq_col(PgTestPost::account_id()))
-        .filter(PgTestPost::score().is_not_null().into())
+        .order_by(PgTestAccount::username().asc())
         .fetch_all(&db)
         .await
         .unwrap();
-    assert_eq!(full_joined.len(), 2);
+    assert_eq!(full_joined.len(), 3);
+    assert!(full_joined
+        .iter()
+        .any(|r| r.username.as_deref() == Some("charlie") && r.title.is_none()));
 
     // DISTINCT ON, cursor pagination, array_overlaps, and FOR UPDATE SKIP LOCKED (#36, #12, #10)
     let distinct_roles: Vec<PgTestAccount> = PgTestAccount::select()
@@ -392,7 +414,12 @@ async fn test_crud_types_joins_subqueries_aggregations_and_errors() {
         .unwrap();
     assert_eq!(overlapping.len(), 1);
 
-    // CTE query (#13)
+    // CTE query (#13) - verify outer query depends on `top_posts`
+    #[derive(Debug, Clone, RelationalModel)]
+    #[table_name = "top_posts"]
+    struct TopPost {
+        account_id: i32,
+    }
     let cte_rows: Vec<PgTestAccount> = PgTestAccount::select()
         .with_cte(
             "top_posts",
@@ -400,11 +427,16 @@ async fn test_crud_types_joins_subqueries_aggregations_and_errors() {
                 .select_field(PgTestPost::account_id())
                 .where_clause(PgTestPost::score().gte(100)),
         )
-        .filter(PgTestAccount::age().between(20, 45).into())
+        .filter(
+            PgTestAccount::id()
+                .in_query(TopPost::select().select_field(TopPost::account_id()))
+                .into(),
+        )
         .fetch_all(&db)
         .await
         .unwrap();
-    assert_eq!(cte_rows.len(), 3);
+    assert_eq!(cte_rows.len(), 1);
+    assert_eq!(cte_rows[0].username, "alice");
 
     // FOR UPDATE SKIP LOCKED inside transaction (#36)
     let locked: Vec<PgTestAccount> = db
@@ -492,6 +524,13 @@ async fn test_crud_types_joins_subqueries_aggregations_and_errors() {
         .unwrap();
     assert_eq!(soft_deleted, 1);
 
+    let charlie_soft: PgTestAccount = PgTestAccount::select()
+        .filter(PgTestAccount::username().eq("charlie".to_string()).into())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert!(charlie_soft.deleted_at.is_some());
+
     let deleted = PgTestAccount::delete()
         .where_clause(PgTestAccount::username().eq("charlie".to_string()))
         .execute(&db)
@@ -531,15 +570,19 @@ async fn test_crud_types_joins_subqueries_aggregations_and_errors() {
     // Transaction closure auto-rollback on Err
     let tx_res: Result<(), BeatrixError> = db
         .transaction(|tx| async move {
-            PgTestAccount::update()
+            let affected = PgTestAccount::update()
                 .set(PgTestAccount::age(), 500)
                 .where_clause(PgTestAccount::username().eq("bob".to_string()))
                 .execute(&tx)
                 .await?;
+            assert_eq!(affected, 1);
             Err(BeatrixError::ValidationError("force rollback".into()))
         })
         .await;
-    assert!(tx_res.is_err());
+    assert!(matches!(
+        tx_res,
+        Err(BeatrixError::ValidationError(ref msg)) if msg == "force rollback"
+    ));
     let bob_still: PgTestAccount = PgTestAccount::select()
         .filter(PgTestAccount::username().eq("bob".to_string()).into())
         .fetch_one(&db)
@@ -550,9 +593,10 @@ async fn test_crud_types_joins_subqueries_aggregations_and_errors() {
 
 #[tokio::test]
 async fn test_migrations_and_runner() {
-    let db = Postgres::new(&test_db_url(), Some(2)).await.unwrap();
+    // Isolate test history & schema in a dedicated schema on a single connection
+    let db = Postgres::new(&test_db_url(), Some(1)).await.unwrap();
     db.execute_raw(
-        "DROP TABLE IF EXISTS _beatrix_migrations CASCADE; DROP TABLE IF EXISTS mig_items CASCADE;",
+        "DROP SCHEMA IF EXISTS beatrix_test_mig CASCADE; CREATE SCHEMA beatrix_test_mig; SET search_path TO beatrix_test_mig;",
     )
     .await
     .unwrap();
@@ -578,6 +622,15 @@ async fn test_migrations_and_runner() {
     let applied = MigrationRunner::apply(&db, &migrations).await.unwrap();
     assert_eq!(applied, vec![20260101000001, 20260101000002]);
 
+    // Verify `mig_items.note` exists in schema after apply
+    let note_exists: bool = beatrix::sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'beatrix_test_mig' AND table_name = 'mig_items' AND column_name = 'note')",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(note_exists);
+
     // Idempotent second run
     let applied_again = MigrationRunner::apply(&db, &migrations).await.unwrap();
     assert!(applied_again.is_empty());
@@ -585,18 +638,38 @@ async fn test_migrations_and_runner() {
     let records = MigrationRunner::applied_migrations(&db).await.unwrap();
     assert_eq!(records.len(), 2);
 
-    // Rollback m2 then m1
+    // Rollback m2: `note` column removed, `mig_items` table remains
     let rolled = MigrationRunner::rollback_last(&db, &migrations)
         .await
         .unwrap();
     assert_eq!(rolled, Some(20260101000002));
+    let note_after_m2: bool = beatrix::sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema = 'beatrix_test_mig' AND table_name = 'mig_items' AND column_name = 'note')",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(!note_after_m2);
+
+    // Rollback m1: `mig_items` table removed
     let rolled2 = MigrationRunner::rollback_last(&db, &migrations)
         .await
         .unwrap();
     assert_eq!(rolled2, Some(20260101000001));
+    let table_after_m1: bool = beatrix::sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'beatrix_test_mig' AND table_name = 'mig_items')",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(!table_after_m1);
 
     let records_after = MigrationRunner::applied_migrations(&db).await.unwrap();
     assert!(records_after.is_empty());
+
+    db.execute_raw("DROP SCHEMA IF EXISTS beatrix_test_mig CASCADE;")
+        .await
+        .unwrap();
 }
 
 #[derive(Debug, Clone, RelationalModel, PartialEq, Eq)]
@@ -688,6 +761,23 @@ async fn test_tenant_scope() {
         .await
         .unwrap();
     assert_eq!(updated, 1);
+
+    assert_eq!(
+        scope_a
+            .find_by_uuid::<PgTenantNote>(id_a)
+            .await
+            .unwrap()
+            .title,
+        "Updated A"
+    );
+    assert_eq!(
+        scope_b
+            .find_by_uuid::<PgTenantNote>(id_b)
+            .await
+            .unwrap()
+            .title,
+        "Note B"
+    );
 
     // Deleting org_b's ID from org_a scope must affect 0 rows
     assert!(!scope_a.delete_by_uuid::<PgTenantNote>(id_b).await.unwrap());

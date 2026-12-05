@@ -70,21 +70,18 @@ pub fn impl_postgres_enum(ast: &DeriveInput) -> TokenStream {
     }
 
     quote! {
-        #[cfg(feature = "postgres")]
         impl beatrix_core::sqlx::Type<beatrix_core::sqlx::Postgres> for #enum_name {
             fn type_info() -> beatrix_core::sqlx::postgres::PgTypeInfo {
                 beatrix_core::sqlx::postgres::PgTypeInfo::with_name(#pg_type_name)
             }
         }
 
-        #[cfg(feature = "postgres")]
         impl beatrix_core::sqlx::postgres::PgHasArrayType for #enum_name {
             fn array_type_info() -> beatrix_core::sqlx::postgres::PgTypeInfo {
                 beatrix_core::sqlx::postgres::PgTypeInfo::with_name(#pg_array_name)
             }
         }
 
-        #[cfg(feature = "postgres")]
         impl<'q> beatrix_core::sqlx::Encode<'q, beatrix_core::sqlx::Postgres> for #enum_name {
             fn encode_by_ref(
                 &self,
@@ -97,7 +94,6 @@ pub fn impl_postgres_enum(ast: &DeriveInput) -> TokenStream {
             }
         }
 
-        #[cfg(feature = "postgres")]
         impl<'r> beatrix_core::sqlx::Decode<'r, beatrix_core::sqlx::Postgres> for #enum_name {
             fn decode(
                 value: beatrix_core::sqlx::postgres::PgValueRef<'r>,

@@ -81,6 +81,7 @@ fn gen_trait_columns_method(ast: &DeriveInput) -> TokenStream {
 
 fn gen_from_row_impl(ast: &DeriveInput) -> TokenStream {
     let struct_name = &ast.ident;
+    let (impl_generics, ty_generics, where_clause) = ast.generics.split_for_impl();
     let fields = get_struct_fields(ast);
 
     let field_extracts = fields.into_iter().filter_map(|field| {
@@ -89,14 +90,13 @@ fn gen_from_row_impl(ast: &DeriveInput) -> TokenStream {
             get_attr_string(&field.attrs, "name").unwrap_or_else(|| field_ident.to_string());
 
         Some(quote! {
-            #field_ident: row.get(#col_name)
+            #field_ident: row.try_get(#col_name)?
         })
     });
 
     quote! {
-        #[cfg(feature = "postgres")]
-        impl<'r> beatrix_core::sqlx::FromRow<'r, beatrix_core::sqlx::postgres::PgRow> for #struct_name {
-            fn from_row(row: &'r beatrix_core::sqlx::postgres::PgRow) -> Result<Self, beatrix_core::sqlx::Error> {
+        impl #impl_generics beatrix_core::sqlx::FromRow<'_, beatrix_core::sqlx::postgres::PgRow> for #struct_name #ty_generics #where_clause {
+            fn from_row(row: &'_ beatrix_core::sqlx::postgres::PgRow) -> Result<Self, beatrix_core::sqlx::Error> {
                 use beatrix_core::sqlx::Row;
                 Ok(Self {
                     #(#field_extracts),*
@@ -112,6 +112,7 @@ fn has_attr(attrs: &[syn::Attribute], attr_ident: &str) -> bool {
 
 fn gen_insertable_impl(ast: &DeriveInput) -> TokenStream {
     let struct_name = &ast.ident;
+    let (impl_generics, ty_generics, where_clause) = ast.generics.split_for_impl();
     let fields = get_struct_fields(ast);
 
     let insert_fields: Vec<&Field> = fields
@@ -133,8 +134,7 @@ fn gen_insertable_impl(ast: &DeriveInput) -> TokenStream {
     });
 
     quote! {
-        #[cfg(feature = "postgres")]
-        impl beatrix_core::relational::insert::Insertable<beatrix_core::sqlx::Postgres> for #struct_name {
+        impl #impl_generics beatrix_core::relational::insert::Insertable<beatrix_core::sqlx::Postgres> for #struct_name #ty_generics #where_clause {
             fn insert_columns() -> Vec<&'static str> {
                 vec![#(#col_names),*]
             }
@@ -153,6 +153,7 @@ fn gen_insertable_impl(ast: &DeriveInput) -> TokenStream {
 
 pub fn impl_relational_model(ast: &DeriveInput) -> TokenStream {
     let struct_name = &ast.ident;
+    let (impl_generics, ty_generics, where_clause) = ast.generics.split_for_impl();
     let table_name = get_table_name(ast);
 
     let field_methods = gen_field_methods(ast, &table_name);
@@ -161,7 +162,7 @@ pub fn impl_relational_model(ast: &DeriveInput) -> TokenStream {
     let insertable_impl = gen_insertable_impl(ast);
 
     quote! {
-        impl beatrix_core::relational::table::Table for #struct_name {
+        impl #impl_generics beatrix_core::relational::table::Table for #struct_name #ty_generics #where_clause {
             fn table_details() -> beatrix_core::relational::table::TableDetails {
                 beatrix_core::relational::table::TableDetails {
                     name: #table_name.to_string(),
@@ -176,11 +177,14 @@ pub fn impl_relational_model(ast: &DeriveInput) -> TokenStream {
             where
                 Self: Sized,
             {
-                <beatrix_core::relational::select::Select<Self, DB> as beatrix_core::relational::select::SelectType<DB>>::new(Self::columns(), vec![Self::table_details()])
+                <beatrix_core::relational::select::Select<Self, DB> as beatrix_core::relational::select::SelectType<DB>>::new(
+                    <Self as beatrix_core::relational::table::Table>::columns(),
+                    vec![<Self as beatrix_core::relational::table::Table>::table_details()],
+                )
             }
         }
 
-        impl #struct_name {
+        impl #impl_generics #struct_name #ty_generics #where_clause {
             // Insert the generated pub fn id(), pub fn name() here
             #field_methods
         }

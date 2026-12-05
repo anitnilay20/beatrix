@@ -1,6 +1,9 @@
 use crate::relational::{column::ColumnType, sql::SqlTable};
 
-use super::{db::Database, helpers::format_name};
+use super::{
+    db::Database,
+    helpers::{escape_ident, format_name},
+};
 
 #[derive(Debug, Clone)]
 pub struct TableDetails {
@@ -58,10 +61,10 @@ impl<T: Database> SqlTable<T> for TableDetails {
         format!(
             "{}{}{} as {}{}{}",
             db.backtick_open(),
-            self.table_name(),
+            escape_ident(&self.table_name()),
             db.backtick_close(),
             db.backtick_open(),
-            self.alias(),
+            escape_ident(&self.alias()),
             db.backtick_close()
         )
     }

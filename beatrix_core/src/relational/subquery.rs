@@ -1,6 +1,6 @@
 use super::column::Column;
 use super::filters::{FilterType, LogicalOperator};
-use super::helpers::format_name;
+use super::helpers::{escape_ident, format_name};
 use super::query::QueryBuilder;
 
 /// Type-erased compiled subquery (`SELECT ...`) with its bound parameters.
@@ -134,7 +134,7 @@ impl<DB: sqlx::Database> ScalarSubquery<DB> {
     pub fn append_to(&self, qb: &mut QueryBuilder<DB>) {
         qb.push_sql("(");
         self.subquery.append_to(qb);
-        qb.push_sql(&format!(") AS \"{}\"", self.alias));
+        qb.push_sql(&format!(") AS \"{}\"", escape_ident(&self.alias)));
     }
 }
 
@@ -171,7 +171,7 @@ impl<DB: sqlx::Database> CteClause<DB> {
     }
 
     pub fn append_to(&self, qb: &mut QueryBuilder<DB>) {
-        qb.push_sql(&format!("\"{}\" AS (", self.name));
+        qb.push_sql(&format!("\"{}\" AS (", escape_ident(&self.name)));
         self.base.append_to(qb);
         if let Some(rec) = &self.recursive_part {
             qb.push_sql(" UNION ALL ");

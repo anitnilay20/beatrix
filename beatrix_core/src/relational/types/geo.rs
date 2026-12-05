@@ -98,21 +98,68 @@ impl<'q> Encode<'q, Postgres> for PgBox {
 
 impl<'r> Decode<'r, Postgres> for PgBox {
     fn decode(value: PgValueRef<'r>) -> Result<Self, sqlx::error::BoxDynError> {
-        let bytes = value.as_bytes()?;
-        if bytes.len() != 32 {
-            return Err(format!("Expected 32 bytes for box, got {}", bytes.len()).into());
+        match value.format() {
+            PgValueFormat::Binary => {
+                let bytes = value.as_bytes()?;
+                if bytes.len() != 32 {
+                    return Err(format!("Expected 32 bytes for box, got {}", bytes.len()).into());
+                }
+                Ok(Self {
+                    high: PgPoint::new(
+                        f64::from_be_bytes(bytes[0..8].try_into()?),
+                        f64::from_be_bytes(bytes[8..16].try_into()?),
+                    ),
+                    low: PgPoint::new(
+                        f64::from_be_bytes(bytes[16..24].try_into()?),
+                        f64::from_be_bytes(bytes[24..32].try_into()?),
+                    ),
+                })
+            }
+            PgValueFormat::Text => parse_box_text(value.as_str()?),
         }
-        Ok(Self {
-            high: PgPoint::new(
-                f64::from_be_bytes(bytes[0..8].try_into()?),
-                f64::from_be_bytes(bytes[8..16].try_into()?),
-            ),
-            low: PgPoint::new(
-                f64::from_be_bytes(bytes[16..24].try_into()?),
-                f64::from_be_bytes(bytes[24..32].try_into()?),
-            ),
-        })
     }
+}
+
+fn parse_point_str(s: &str) -> Result<PgPoint, sqlx::error::BoxDynError> {
+    let inner = s
+        .trim()
+        .strip_prefix('(')
+        .and_then(|v| v.strip_suffix(')'))
+        .ok_or_else(|| format!("Invalid point text: {}", s))?;
+    let (xs, ys) = inner
+        .split_once(',')
+        .ok_or_else(|| format!("Invalid point coordinates: {}", s))?;
+    Ok(PgPoint::new(xs.trim().parse()?, ys.trim().parse()?))
+}
+
+fn parse_box_text(s: &str) -> Result<PgBox, sqlx::error::BoxDynError> {
+    let trimmed = s.trim();
+    let inner = trimmed
+        .strip_prefix("((")
+        .and_then(|v| v.strip_suffix("))"))
+        .map(|v| format!("({})", v))
+        .unwrap_or_else(|| trimmed.to_string());
+    let (p1, p2) = inner
+        .split_once("),(")
+        .ok_or_else(|| format!("Invalid box text: {}", s))?;
+    let high = parse_point_str(&format!("{})", p1))?;
+    let low = parse_point_str(&format!("({}", p2))?;
+    Ok(PgBox::new(high, low))
+}
+
+fn parse_circle_text(s: &str) -> Result<PgCircle, sqlx::error::BoxDynError> {
+    let inner = s
+        .trim()
+        .strip_prefix('<')
+        .and_then(|v| v.strip_suffix('>'))
+        .ok_or_else(|| format!("Invalid circle text: {}", s))?;
+    let (pt_str, r_str) = inner
+        .rsplit_once(',')
+        .ok_or_else(|| format!("Invalid circle text: {}", s))?;
+    Ok(PgCircle::new(
+        parse_point_str(pt_str)?,
+        r_str.trim().parse()?,
+    ))
 }
 
 /// PostgreSQL `CIRCLE` geometric type `<(x, y), radius>`.
@@ -148,16 +195,38 @@ impl<'q> Encode<'q, Postgres> for PgCircle {
 
 impl<'r> Decode<'r, Postgres> for PgCircle {
     fn decode(value: PgValueRef<'r>) -> Result<Self, sqlx::error::BoxDynError> {
-        let bytes = value.as_bytes()?;
-        if bytes.len() != 24 {
-            return Err(format!("Expected 24 bytes for circle, got {}", bytes.len()).into());
+        match value.format() {
+            PgValueFormat::Binary => {
+                let bytes = value.as_bytes()?;
+                if bytes.len() != 24 {
+                    return Err(format!("Expected 24 bytes for circle, got {}", bytes.len()).into());
+                }
+                Ok(Self {
+                    center: PgPoint::new(
+                        f64::from_be_bytes(bytes[0..8].try_into()?),
+                        f64::from_be_bytes(bytes[8..16].try_into()?),
+                    ),
+                    radius: f64::from_be_bytes(bytes[16..24].try_into()?),
+                })
+            }
+            PgValueFormat::Text => parse_circle_text(value.as_str()?),
         }
-        Ok(Self {
-            center: PgPoint::new(
-                f64::from_be_bytes(bytes[0..8].try_into()?),
-                f64::from_be_bytes(bytes[8..16].try_into()?),
-            ),
-            radius: f64::from_be_bytes(bytes[16..24].try_into()?),
-        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_geo_text_parsing() {
+        let b = parse_box_text("(10.5,20.5),(1,2)").unwrap();
+        assert_eq!(
+            b,
+            PgBox::new(PgPoint::new(10.5, 20.5), PgPoint::new(1.0, 2.0))
+        );
+
+        let c = parse_circle_text("<(3.5,4.5),10>").unwrap();
+        assert_eq!(c, PgCircle::new(PgPoint::new(3.5, 4.5), 10.0));
     }
 }

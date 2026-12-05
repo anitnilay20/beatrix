@@ -32,6 +32,16 @@ impl OrderBy {
         }
     }
 
+    /// Creates an `ORDER BY` qualified with an explicit table/join alias preserved verbatim.
+    pub fn from_alias(alias: &str, column_name: &str, direction: OrderDirection) -> Self {
+        Self {
+            table_name: alias.to_string(),
+            column_name: column_name.to_string(),
+            direction,
+            nulls: None,
+        }
+    }
+
     pub fn nulls_first(mut self) -> Self {
         self.nulls = Some(NullsOrder::First);
         self

@@ -1,5 +1,6 @@
 use super::db::Database;
 use super::filters::FilterType;
+use super::helpers::escape_ident;
 use super::query::QueryBuilder;
 use super::sql::SqlTable;
 use super::table::TableDetails;
@@ -38,6 +39,14 @@ impl<DB: sqlx::Database> JoinClause<DB> {
         table: TableDetails,
         on: Option<Box<dyn FilterType<DB>>>,
     ) -> Self {
+        match join_type {
+            JoinType::Cross => assert!(on.is_none(), "CROSS JOIN cannot have an ON condition"),
+            _ => assert!(
+                on.is_some(),
+                "{} requires an ON condition",
+                join_type.as_sql()
+            ),
+        }
         Self {
             join_type,
             table,
@@ -62,10 +71,10 @@ impl<DB: sqlx::Database> JoinClause<DB> {
         let table_sql = format!(
             "{}{}{} as {}{}{}",
             open,
-            self.table.table_name(),
+            escape_ident(&self.table.table_name()),
             close,
             open,
-            self.table.alias(),
+            escape_ident(&self.table.alias()),
             close
         );
         query_builder.push_sql(&format!(" {} {}", self.join_type.as_sql(), table_sql));

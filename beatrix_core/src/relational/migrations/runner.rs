@@ -24,19 +24,22 @@ impl MigrationRunner {
                 version BIGINT PRIMARY KEY,
                 name TEXT NOT NULL,
                 checksum TEXT NOT NULL,
-                applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+                applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                applied_order BIGSERIAL
             );
+            ALTER TABLE _beatrix_migrations
+                ADD COLUMN IF NOT EXISTS applied_order BIGSERIAL;
             "#,
         )
         .await?;
         Ok(())
     }
 
-    /// Lists all applied migrations ordered by version ascending.
+    /// Lists all applied migrations ordered by application order ascending.
     pub async fn applied_migrations(db: &Postgres) -> Result<Vec<MigrationRecord>, BeatrixError> {
         Self::ensure_history_table(db).await?;
         sqlx::query_as::<_, MigrationRecord>(
-            "SELECT version, name, checksum FROM _beatrix_migrations ORDER BY version ASC",
+            "SELECT version, name, checksum FROM _beatrix_migrations ORDER BY applied_order ASC, version ASC",
         )
         .fetch_all(db.pool())
         .await
@@ -111,11 +114,31 @@ impl MigrationRunner {
                 ))
             })?;
 
-        let down_sql = migration.down_sql();
-        let tx = db.begin().await?;
-        if !down_sql.trim().is_empty() {
-            tx.execute_raw(&down_sql).await?;
+        let up_checksum = compute_checksum(&migration.up_sql());
+        if up_checksum != last.checksum {
+            return Err(BeatrixError::MigrationError(format!(
+                "Checksum mismatch for rollback of migration {} ('{}'): applied {}, current {}",
+                last.version, last.name, last.checksum, up_checksum
+            )));
         }
+
+        if migration.irreversible {
+            return Err(BeatrixError::MigrationError(format!(
+                "Migration {} ('{}') contains irreversible operations and has no explicit down SQL",
+                last.version, last.name
+            )));
+        }
+
+        let down_sql = migration.down_sql();
+        if down_sql.trim().is_empty() {
+            return Err(BeatrixError::MigrationError(format!(
+                "Migration {} ('{}') has no down SQL definition; cannot roll back",
+                last.version, last.name
+            )));
+        }
+
+        let tx = db.begin().await?;
+        tx.execute_raw(&down_sql).await?;
         tx.execute_raw(&format!(
             "DELETE FROM _beatrix_migrations WHERE version = {};",
             last.version

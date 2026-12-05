@@ -189,7 +189,7 @@ impl TableBuilder {
     pub fn build_create_sql(&self, table_name: &str) -> String {
         let cols: Vec<String> = self.columns.iter().map(|c| c.to_sql()).collect();
         format!(
-            "CREATE TABLE IF NOT EXISTS \"{}\" (\n    {}\n);",
+            "CREATE TABLE \"{}\" (\n    {}\n);",
             table_name,
             cols.join(",\n    ")
         )
@@ -201,6 +201,7 @@ impl TableBuilder {
 pub struct AlterTableBuilder {
     up_stmts: Vec<String>,
     down_stmts: Vec<String>,
+    irreversible: bool,
 }
 
 impl AlterTableBuilder {
@@ -227,6 +228,7 @@ impl AlterTableBuilder {
             "ALTER TABLE \"{}\" DROP COLUMN IF EXISTS \"{}\";",
             table, column_name
         ));
+        self.irreversible = true;
         self
     }
 
@@ -247,6 +249,7 @@ impl AlterTableBuilder {
             "ALTER TABLE \"{}\" ALTER COLUMN \"{}\" TYPE {};",
             table, column_name, new_type
         ));
+        self.irreversible = true;
         self
     }
 }
@@ -258,6 +261,7 @@ pub struct Migration {
     pub name: String,
     pub up_statements: Vec<String>,
     pub down_statements: Vec<String>,
+    pub irreversible: bool,
 }
 
 impl Migration {
@@ -267,6 +271,7 @@ impl Migration {
             name: name.into(),
             up_statements: Vec::new(),
             down_statements: Vec::new(),
+            irreversible: false,
         }
     }
 
@@ -290,6 +295,8 @@ impl Migration {
     }
 
     /// Generates a `CREATE TABLE` migration from a `Table` model's columns.
+    /// Note: Because `Table::columns()` does not carry SQL type metadata, `id` is mapped to
+    /// `SERIAL` and all other columns are mapped to `TEXT`. Use `create_table` for explicit types.
     pub fn create_table_for<T: crate::relational::table::Table>(self) -> Self {
         let details = T::table_details();
         let table_name = details.table_name();
@@ -310,8 +317,11 @@ impl Migration {
         F: FnOnce(AlterTableBuilder, &str) -> AlterTableBuilder,
     {
         let ab = f(AlterTableBuilder::new(), table_name);
+        if ab.irreversible {
+            self.irreversible = true;
+        }
         self.up_statements.extend(ab.up_stmts);
-        for d in ab.down_stmts.into_iter().rev() {
+        for d in ab.down_stmts {
             self.down_statements.insert(0, d);
         }
         self
@@ -320,6 +330,7 @@ impl Migration {
     pub fn drop_table(mut self, table_name: &str) -> Self {
         self.up_statements
             .push(format!("DROP TABLE IF EXISTS \"{}\" CASCADE;", table_name));
+        self.irreversible = true;
         self
     }
 
@@ -330,6 +341,7 @@ impl Migration {
 
     pub fn raw_down_sql(mut self, sql: impl Into<String>) -> Self {
         self.down_statements.push(sql.into());
+        self.irreversible = false;
         self
     }
 

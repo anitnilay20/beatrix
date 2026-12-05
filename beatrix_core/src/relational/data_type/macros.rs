@@ -17,7 +17,8 @@ macro_rules! impl_sql_for_character {
         $(
             impl $crate::relational::sql::Sql for $t {
                 fn to_sql(&self) -> String {
-                    format!("'{}'", self)
+                    let s = self.to_string().replace('\'', "''");
+                    format!("'{}'", s)
                 }
             }
         )*

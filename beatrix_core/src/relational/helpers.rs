@@ -15,3 +15,16 @@ pub(crate) fn format_name(name: &str) -> String {
 
     new_name
 }
+
+/// Escapes embedded double quotes in SQL identifiers by doubling them.
+pub(crate) fn escape_ident(ident: &str) -> String {
+    ident.replace('"', "\"\"")
+}
+
+/// Escapes `%`, `_`, and `\` in literal strings before wrapping with `LIKE` wildcards.
+pub(crate) fn escape_like(input: &str) -> String {
+    input
+        .replace('\\', "\\\\")
+        .replace('%', "\\%")
+        .replace('_', "\\_")
+}

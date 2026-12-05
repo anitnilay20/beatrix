@@ -4,7 +4,7 @@ use super::{
     aggregation::{AggregateExpr, AggregateFunc},
     db::Database,
     filters::{ColumnComparisonFilter, Expression, Filters, InFilter, NullFilter},
-    helpers::format_name,
+    helpers::{escape_ident, escape_like, format_name},
     order::{OrderBy, OrderDirection},
     subquery::{InSubqueryFilter, IntoSubquery},
 };
@@ -29,7 +29,7 @@ impl<T: ?Sized + ColumnType, DB: Database> SqlColumn<DB> for T {
             self.column_name(),
             db.backtick_close(),
             db.backtick_open(),
-            self.alias(),
+            escape_ident(&self.alias()),
             db.backtick_close()
         )
     }
@@ -47,7 +47,7 @@ impl<DB: Database> SqlColumn<DB> for Box<dyn ColumnType> {
             self.column_name(),
             db.backtick_close(),
             db.backtick_open(),
-            self.alias(),
+            escape_ident(&self.alias()),
             db.backtick_close()
         )
     }
@@ -310,17 +310,17 @@ where
 
 impl Column<String> {
     pub fn starts_with(self, prefix: &str) -> Filters<String, String> {
-        self.like(format!("{}%", prefix))
+        self.like(format!("{}%", escape_like(prefix)))
     }
 
     pub fn ends_with(self, suffix: &str) -> Filters<String, String> {
-        self.like(format!("%{}", suffix))
+        self.like(format!("%{}", escape_like(suffix)))
     }
 
     pub fn contains(self, substr: &str) -> Filters<String, String> {
-        self.like(format!("%{}%", substr))
+        self.like(format!("%{}%", escape_like(substr)))
     }
 }
 
 impl_comparison_for_column!(i8, i16, i32, i64, f32, f64, uuid::Uuid);
-impl_column_for_characters!(char, String);
+impl_column_for_characters!(String);

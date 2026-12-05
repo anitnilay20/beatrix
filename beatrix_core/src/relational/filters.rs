@@ -150,6 +150,10 @@ impl<DB: sqlx::Database> FilterType<DB> for LogicalOperator<DB> {
     fn add_to_query(&self, builder: &mut QueryBuilder<DB>) {
         match self {
             LogicalOperator::And(filters) => {
+                if filters.is_empty() {
+                    builder.push_sql("TRUE");
+                    return;
+                }
                 builder.push_sql("(");
                 for (i, filter) in filters.iter().enumerate() {
                     if i > 0 {
@@ -160,6 +164,10 @@ impl<DB: sqlx::Database> FilterType<DB> for LogicalOperator<DB> {
                 builder.push_sql(")");
             }
             LogicalOperator::Or(filters) => {
+                if filters.is_empty() {
+                    builder.push_sql("FALSE");
+                    return;
+                }
                 builder.push_sql("(");
                 for (i, filter) in filters.iter().enumerate() {
                     if i > 0 {

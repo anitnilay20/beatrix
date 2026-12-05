@@ -3,12 +3,12 @@ use std::pin::Pin;
 use futures::Stream;
 
 use crate::relational::{
-    aggregation::{AggregateExpr, AggregateFunc},
+    aggregation::AggregateExpr,
     column::{Column, ColumnType},
     db::{postgres::Postgres, Database},
     error::BeatrixError,
     filters::{FilterType, LogicalOperator},
-    helpers::format_name,
+    helpers::{escape_ident, format_name},
     join::{JoinClause, JoinType},
     order::{OrderBy, OrderDirection},
     query::QueryBuilder,
@@ -461,61 +461,15 @@ impl<T: Send + Sync, Backend: sqlx::Database> Select<T, Backend> {
             if need_comma {
                 qb.push_sql(", ");
             }
-            let agg_sql = match agg.func {
-                AggregateFunc::RowNumber | AggregateFunc::Rank | AggregateFunc::DenseRank => {
-                    let base = format!("{}()", agg.func.sql_name());
-                    if let Some(win) = &agg.window {
-                        let mut parts = Vec::new();
-                        if !win.partition_by.is_empty() {
-                            let pcols: Vec<String> = win
-                                .partition_by
-                                .iter()
-                                .map(|(t, c)| {
-                                    format!("{}{}{}.{}{}{}", open, t, close, open, c, close)
-                                })
-                                .collect();
-                            parts.push(format!("PARTITION BY {}", pcols.join(", ")));
-                        }
-                        if !win.order_by.is_empty() {
-                            let ocols: Vec<String> = win
-                                .order_by
-                                .iter()
-                                .map(|o| format_order_by(o, open, close))
-                                .collect();
-                            parts.push(format!("ORDER BY {}", ocols.join(", ")));
-                        }
-                        format!("{} OVER ({})", base, parts.join(" "))
-                    } else {
-                        base
-                    }
-                }
-                AggregateFunc::CountDistinct => {
-                    format!(
-                        "COUNT(DISTINCT {}{}{}.{}{}{})",
-                        open, agg.table_name, close, open, agg.column_name, close
-                    )
-                }
-                _ => {
-                    if let Some(custom) = &agg.custom_sql {
-                        custom.clone()
-                    } else if agg.column_name == "*" {
-                        format!("{}(*)", agg.func.sql_name())
-                    } else {
-                        format!(
-                            "{}({}{}{}.{}{}{})",
-                            agg.func.sql_name(),
-                            open,
-                            agg.table_name,
-                            close,
-                            open,
-                            agg.column_name,
-                            close
-                        )
-                    }
-                }
-            };
+            let agg_sql = agg.expr_sql_with_quotes(open, close);
             if let Some(alias) = &agg.alias {
-                qb.push_sql(&format!("{} AS {}{}{}", agg_sql, open, alias, close));
+                qb.push_sql(&format!(
+                    "{} AS {}{}{}",
+                    agg_sql,
+                    open,
+                    escape_ident(alias),
+                    close
+                ));
             } else {
                 qb.push_sql(&agg_sql);
             }
@@ -629,23 +583,39 @@ fn format_order_by(order: &OrderBy, open: &str, close: &str) -> String {
 }
 
 impl<T: Send + Sync> Select<T, sqlx::Postgres> {
-    /// Streams rows asynchronously from PostgreSQL.
+    /// Streams rows incrementally from PostgreSQL.
     pub fn stream<'a, A>(
         &self,
         db: &'a Postgres,
     ) -> Pin<Box<dyn Stream<Item = Result<A, BeatrixError>> + Send + 'a>>
     where
-        A: Send + Unpin + for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> + 'a,
+        A: Send + Unpin + for<'r> sqlx::FromRow<'r, sqlx::postgres::PgRow> + 'static,
     {
         db.stream_owned(self.to_sql(db))
     }
 
-    /// Executes `SELECT COUNT(*)` for the current query's `FROM` / `JOIN` / `WHERE`.
+    /// Executes `SELECT COUNT(*)` for the current query's `WITH` / `FROM` / `JOIN` / `WHERE`.
     pub async fn count_all<DB>(&self, db: &DB) -> Result<i64, BeatrixError>
     where
         DB: Database<Backend = sqlx::Postgres> + Sync,
     {
-        let mut qb = QueryBuilder::new(format!("SELECT COUNT(*) FROM {}", self.from.to_sql(db)));
+        let mut qb = QueryBuilder::new(String::new());
+        if !self.ctes.is_empty() {
+            let has_recursive = self.ctes.iter().any(|c| c.recursive);
+            qb.push_sql(if has_recursive {
+                "WITH RECURSIVE "
+            } else {
+                "WITH "
+            });
+            for (i, cte) in self.ctes.iter().enumerate() {
+                if i > 0 {
+                    qb.push_sql(", ");
+                }
+                cte.append_to(&mut qb);
+            }
+            qb.push_sql(" ");
+        }
+        qb.push_sql(&format!("SELECT COUNT(*) FROM {}", self.from.to_sql(db)));
         for join in &self.joins {
             join.add_to_query(db, &mut qb);
         }
