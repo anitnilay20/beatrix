@@ -58,6 +58,11 @@ impl Postgres {
         &self.pool
     }
 
+    /// Returns a tenant-isolated `TenantScope` enforcing `tenant_id` on queries.
+    pub fn tenant<'a>(&'a self, tenant_id: &'a str) -> crate::relational::tenant::TenantScope<'a> {
+        crate::relational::tenant::TenantScope::new(&self.pool, tenant_id)
+    }
+
     pub fn metrics(&self) -> PoolMetricsSnapshot {
         let pool_size = self.pool.size();
         let idle = self.pool.num_idle();

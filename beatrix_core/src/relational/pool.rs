@@ -131,6 +131,32 @@ impl PostgresPool {
         })
     }
 
+    /// Connects to PostgreSQL with `max_connections` using default `PoolConfig`.
+    pub async fn connect(
+        connection_string: &str,
+        max_connections: u32,
+    ) -> Result<Self, BeatrixError> {
+        Self::new(
+            connection_string,
+            PoolConfig::default().max_connections(max_connections),
+        )
+        .await
+    }
+
+    /// Wraps an existing `sqlx::PgPool` in a `PostgresPool`.
+    pub fn from_pool(pool: PgPool) -> Self {
+        Self {
+            pool,
+            config: PoolConfig::default(),
+            metrics: Arc::new(PoolMetrics::default()),
+        }
+    }
+
+    /// Returns a tenant-isolated `TenantScope` enforcing `tenant_id` on queries.
+    pub fn tenant<'a>(&'a self, tenant_id: &'a str) -> super::tenant::TenantScope<'a> {
+        super::tenant::TenantScope::new(&self.pool, tenant_id)
+    }
+
     /// Returns a `Postgres` database handle backed by this pool.
     pub async fn get(&self) -> Result<Postgres, BeatrixError> {
         if self.pool.is_closed() {

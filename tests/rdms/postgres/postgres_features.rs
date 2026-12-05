@@ -10,7 +10,8 @@ use beatrix::relational::migrations::{Migration, MigrationRunner};
 use beatrix::relational::table::Table;
 use beatrix::relational::types::{Json, Jsonb, PgPoint, Uuid};
 use beatrix::relational::{
-    exists, not, not_exists, BeatrixError, IsolationLevel, PoolConfig, Postgres, PostgresPool,
+    exists, not, not_exists, BeatrixError, BeatrixModel, BeatrixPool, IsolationLevel, PoolConfig,
+    Postgres, PostgresPool,
 };
 use beatrix_macro::{PostgresEnum, RelationalModel};
 
@@ -596,4 +597,101 @@ async fn test_migrations_and_runner() {
 
     let records_after = MigrationRunner::applied_migrations(&db).await.unwrap();
     assert!(records_after.is_empty());
+}
+
+#[derive(Debug, Clone, RelationalModel, PartialEq, Eq)]
+#[table_name = "pg_tenant_notes"]
+struct PgTenantNote {
+    id: Uuid,
+    tenant_id: String,
+    title: String,
+}
+
+impl BeatrixModel for PgTenantNote {
+    fn table_name() -> &'static str {
+        "pg_tenant_notes"
+    }
+}
+
+#[tokio::test]
+async fn test_tenant_scope() {
+    let pool = BeatrixPool::connect(&test_db_url(), 4).await.unwrap();
+    let db = pool.get().await.unwrap();
+    db.execute_raw(
+        r#"
+        DROP TABLE IF EXISTS pg_tenant_notes CASCADE;
+        CREATE TABLE pg_tenant_notes (
+            id UUID PRIMARY KEY,
+            tenant_id VARCHAR(64) NOT NULL,
+            title TEXT NOT NULL
+        );
+        "#,
+    )
+    .await
+    .unwrap();
+
+    let id_a = Uuid::new_v4();
+    let id_b = Uuid::new_v4();
+    PgTenantNote::insert()
+        .values_many(vec![
+            PgTenantNote {
+                id: id_a,
+                tenant_id: "org_a".to_string(),
+                title: "Note A".to_string(),
+            },
+            PgTenantNote {
+                id: id_b,
+                tenant_id: "org_b".to_string(),
+                title: "Note B".to_string(),
+            },
+        ])
+        .execute(&db)
+        .await
+        .unwrap();
+
+    let scope_a = pool.tenant("org_a");
+    let scope_b = pool.tenant("org_b");
+
+    assert_eq!(scope_a.count::<PgTenantNote>().await.unwrap(), 1);
+    assert_eq!(scope_b.count::<PgTenantNote>().await.unwrap(), 1);
+
+    let list_a = scope_a
+        .list::<PgTenantNote>("title ASC", 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(list_a.len(), 1);
+    assert_eq!(list_a[0].title, "Note A");
+
+    // Cross-tenant find must fail with RowNotFound
+    assert!(matches!(
+        scope_a.find_by_uuid::<PgTenantNote>(id_b).await,
+        Err(BeatrixError::RowNotFound)
+    ));
+    assert_eq!(
+        scope_a.find_by_uuid::<PgTenantNote>(id_a).await.unwrap().id,
+        id_a
+    );
+
+    // Typed scoped select/update/delete
+    let typed_a: Vec<PgTenantNote> = scope_a
+        .select::<PgTenantNote>()
+        .fetch_all(&db)
+        .await
+        .unwrap();
+    assert_eq!(typed_a.len(), 1);
+    assert_eq!(typed_a[0].tenant_id, "org_a");
+
+    let updated = scope_a
+        .update::<PgTenantNote>()
+        .set(PgTenantNote::title(), "Updated A".to_string())
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(updated, 1);
+
+    // Deleting org_b's ID from org_a scope must affect 0 rows
+    assert!(!scope_a.delete_by_uuid::<PgTenantNote>(id_b).await.unwrap());
+    assert!(scope_a.delete_by_uuid::<PgTenantNote>(id_a).await.unwrap());
+    assert_eq!(scope_a.count::<PgTenantNote>().await.unwrap(), 0);
+    assert_eq!(scope_b.count::<PgTenantNote>().await.unwrap(), 1);
 }
