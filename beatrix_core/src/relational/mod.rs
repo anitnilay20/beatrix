@@ -29,6 +29,8 @@ pub mod order;
 pub mod pool;
 /// Parameterized `QueryBuilder` accumulating SQL fragments and bound values.
 pub mod query;
+/// Parameterized raw SQL execution helpers (`RawQuery`, `IntoRawQuery`).
+pub mod raw;
 /// Fluent `SELECT` query builder.
 pub mod select;
 /// SQL rendering traits.
@@ -51,6 +53,8 @@ pub use error::{BeatrixError, Result};
 pub use filters::not;
 pub use pool::PostgresPool as BeatrixPool;
 pub use pool::{PoolConfig, PoolMetricsSnapshot, PostgresPool};
+pub use raw::{IntoRawQuery, RawQuery};
 pub use subquery::{exists, not_exists};
 pub use tenant::{BeatrixModel, TenantScope, TenantSelect};
+pub use transaction::PostgresTransaction as BeatrixTx;
 pub use transaction::{IsolationLevel, PostgresTransaction, Savepoint};

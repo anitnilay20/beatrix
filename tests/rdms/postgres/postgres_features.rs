@@ -10,8 +10,8 @@ use beatrix::relational::migrations::{Migration, MigrationRunner};
 use beatrix::relational::table::Table;
 use beatrix::relational::types::{Json, Jsonb, PgPoint, Uuid};
 use beatrix::relational::{
-    exists, not, not_exists, BeatrixError, BeatrixModel, BeatrixPool, IsolationLevel, PoolConfig,
-    Postgres, PostgresPool,
+    exists, not, not_exists, BeatrixError, BeatrixModel, BeatrixPool, BeatrixTx, IsolationLevel,
+    PoolConfig, Postgres, PostgresPool, RawQuery,
 };
 use beatrix_macro::{PostgresEnum, RelationalModel};
 
@@ -784,4 +784,242 @@ async fn test_tenant_scope() {
     assert!(scope_a.delete_by_uuid::<PgTenantNote>(id_a).await.unwrap());
     assert_eq!(scope_a.count::<PgTenantNote>().await.unwrap(), 0);
     assert_eq!(scope_b.count::<PgTenantNote>().await.unwrap(), 1);
+}
+
+#[derive(Debug, Clone, RelationalModel, PartialEq, Eq)]
+#[table_name = "pg_rbac_roles"]
+struct PgRbacRole {
+    #[auto_increment]
+    id: i32,
+    tenant_id: String,
+    role_name: String,
+    permissions: String,
+}
+
+#[derive(Debug, Clone, RelationalModel, PartialEq, Eq)]
+#[table_name = "pg_tenant_modules"]
+struct PgTenantModule {
+    tenant_id: String,
+    module_key: String,
+    enabled: bool,
+}
+
+#[tokio::test]
+async fn test_pool_tx_raw_queries_upserts_and_migrator() {
+    let pool = BeatrixPool::connect(&test_db_url(), 4).await.unwrap();
+
+    // 1. sqlx::migrate::Migrator via pool.run_migrator(&migrator)
+    let tmp_mig_dir = std::env::temp_dir().join(format!("beatrix_sqlx_mig_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_mig_dir);
+    std::fs::create_dir_all(&tmp_mig_dir).unwrap();
+    std::fs::write(
+        tmp_mig_dir.join("20261206000001_create_asaas_tables.sql"),
+        r#"
+        DROP TABLE IF EXISTS pg_rbac_roles CASCADE;
+        DROP TABLE IF EXISTS pg_tenant_modules CASCADE;
+
+        CREATE TABLE pg_rbac_roles (
+            id SERIAL PRIMARY KEY,
+            tenant_id VARCHAR(64) NOT NULL,
+            role_name VARCHAR(64) NOT NULL,
+            permissions TEXT NOT NULL,
+            updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+            UNIQUE (tenant_id, role_name)
+        );
+
+        CREATE TABLE pg_tenant_modules (
+            tenant_id VARCHAR(64) NOT NULL,
+            module_key VARCHAR(64) NOT NULL,
+            enabled BOOLEAN NOT NULL DEFAULT TRUE,
+            PRIMARY KEY (tenant_id, module_key)
+        );
+        "#,
+    )
+    .unwrap();
+
+    pool.execute("DROP TABLE IF EXISTS _sqlx_migrations CASCADE;")
+        .await
+        .unwrap();
+    let migrator = beatrix::sqlx::migrate::Migrator::new(tmp_mig_dir.as_path())
+        .await
+        .unwrap();
+    pool.run_migrator(&migrator).await.unwrap();
+    let _ = std::fs::remove_dir_all(&tmp_mig_dir);
+
+    // 2. ON CONFLICT upsert helpers for idempotent seeding, rbac_roles, and tenant_modules
+    let role = PgRbacRole {
+        id: 0,
+        tenant_id: "org_1".to_string(),
+        role_name: "admin".to_string(),
+        permissions: "read".to_string(),
+    };
+    let inserted_role: PgRbacRole = PgRbacRole::insert()
+        .values(role)
+        .on_conflict_do_update_with_raw(
+            &["tenant_id", "role_name"],
+            &["permissions"],
+            &[("updated_at", "NOW()")],
+        )
+        .returning_all()
+        .fetch_one(&pool.get().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(inserted_role.permissions, "read");
+
+    let updated_role: PgRbacRole = PgRbacRole::insert()
+        .values(PgRbacRole {
+            id: 0,
+            tenant_id: "org_1".to_string(),
+            role_name: "admin".to_string(),
+            permissions: "read,write".to_string(),
+        })
+        .on_conflict_do_update_with_raw(
+            &["tenant_id", "role_name"],
+            &["permissions"],
+            &[("updated_at", "NOW()")],
+        )
+        .returning_all()
+        .fetch_one(&pool.get().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(updated_role.id, inserted_role.id);
+    assert_eq!(updated_role.permissions, "read,write");
+
+    let mod_affected = PgTenantModule::insert()
+        .values(PgTenantModule {
+            tenant_id: "org_1".to_string(),
+            module_key: "voicemd".to_string(),
+            enabled: true,
+        })
+        .on_conflict_do_nothing_on(&["tenant_id", "module_key"])
+        .execute(&pool.get().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(mod_affected, 1);
+
+    let mod_dup = PgTenantModule::insert()
+        .values(PgTenantModule {
+            tenant_id: "org_1".to_string(),
+            module_key: "voicemd".to_string(),
+            enabled: false,
+        })
+        .on_conflict_do_nothing_on(&["tenant_id", "module_key"])
+        .execute(&pool.get().await.unwrap())
+        .await
+        .unwrap();
+    assert_eq!(mod_dup, 0);
+
+    // 3. Parameterized helpers on BeatrixPool (execute, query_one, query_optional, query_all, query_scalar, query_scalar_optional)
+    let cnt: i64 = pool
+        .query_scalar((
+            "SELECT COUNT(*) FROM pg_rbac_roles WHERE tenant_id = $1",
+            beatrix::params!["org_1".to_string()],
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cnt, 1);
+
+    let opt_perm: Option<String> = pool
+        .query_scalar_optional(
+            RawQuery::new(
+                "SELECT permissions FROM pg_rbac_roles WHERE tenant_id = $1 AND role_name = $2",
+            )
+            .bind("org_1".to_string())
+            .bind("missing".to_string()),
+        )
+        .await
+        .unwrap();
+    assert!(opt_perm.is_none());
+
+    let joined_all: Vec<(String, String, bool)> = pool
+        .query_all(
+            RawQuery::new(
+                "SELECT r.role_name, m.module_key, m.enabled \
+                 FROM pg_rbac_roles r \
+                 INNER JOIN pg_tenant_modules m ON m.tenant_id = r.tenant_id \
+                 WHERE r.tenant_id = $1",
+            )
+            .bind("org_1".to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        joined_all,
+        vec![("admin".to_string(), "voicemd".to_string(), true)]
+    );
+
+    // 4. BeatrixTx via pool.begin() with commit() & rollback() and all parameterized helpers
+    let tx: BeatrixTx = pool.begin().await.unwrap();
+    let new_id: i32 = tx
+        .query_scalar(
+            RawQuery::new(
+                "INSERT INTO pg_rbac_roles (tenant_id, role_name, permissions) \
+                 VALUES ($1, $2, $3) RETURNING id",
+            )
+            .bind("org_1".to_string())
+            .bind("doctor".to_string())
+            .bind("clinical".to_string()),
+        )
+        .await
+        .unwrap();
+    assert!(new_id > 0);
+
+    let fetched_tx: PgRbacRole = tx
+        .query_one(
+            RawQuery::new(
+                "SELECT id, tenant_id, role_name, permissions FROM pg_rbac_roles WHERE id = $1",
+            )
+            .bind(new_id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fetched_tx.role_name, "doctor");
+
+    let opt_tx: Option<PgRbacRole> = tx
+        .query_optional(
+            RawQuery::new(
+                "SELECT id, tenant_id, role_name, permissions FROM pg_rbac_roles WHERE id = $1",
+            )
+            .bind(-999),
+        )
+        .await
+        .unwrap();
+    assert!(opt_tx.is_none());
+
+    tx.rollback().await.unwrap();
+
+    // Rolled-back insert must not be visible on pool
+    let after_rb: Option<i32> = pool
+        .query_scalar_optional(
+            RawQuery::new("SELECT id FROM pg_rbac_roles WHERE role_name = $1")
+                .bind("doctor".to_string()),
+        )
+        .await
+        .unwrap();
+    assert!(after_rb.is_none());
+
+    // Commit path
+    let tx2: BeatrixTx = pool.begin().await.unwrap();
+    let affected = tx2
+        .execute(
+            RawQuery::new(
+                "INSERT INTO pg_rbac_roles (tenant_id, role_name, permissions) VALUES ($1, $2, $3)",
+            )
+            .bind("org_1".to_string())
+            .bind("nurse".to_string())
+            .bind("ward".to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(affected, 1);
+    tx2.commit().await.unwrap();
+
+    let committed_role: Option<PgRbacRole> = pool
+        .query_optional(
+            RawQuery::new("SELECT id, tenant_id, role_name, permissions FROM pg_rbac_roles WHERE role_name = $1")
+                .bind("nurse".to_string()),
+        )
+        .await
+        .unwrap();
+    assert_eq!(committed_role.unwrap().permissions, "ward");
 }

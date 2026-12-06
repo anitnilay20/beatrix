@@ -1,6 +1,5 @@
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
 
 use futures::{Stream, StreamExt};
 use sqlx::{postgres::PgPoolOptions, FromRow, PgPool};
@@ -8,7 +7,10 @@ use sqlx::{postgres::PgPoolOptions, FromRow, PgPool};
 use crate::relational::error::BeatrixError;
 use crate::relational::pool::{PoolConfig, PoolMetrics, PoolMetricsSnapshot};
 use crate::relational::query::QueryBuilder;
-use crate::relational::transaction::{IsolationLevel, PostgresTransaction};
+use crate::relational::transaction::{
+    run_transaction_on_pool, run_transaction_with_retry_on_pool, IsolationLevel,
+    PostgresTransaction,
+};
 
 use super::{DBType, Database};
 
@@ -149,68 +151,20 @@ impl Postgres {
         F: FnOnce(PostgresTransaction) -> Fut,
         Fut: std::future::Future<Output = Result<T, BeatrixError>>,
     {
-        let tx = self.begin().await?;
-        match f(tx.clone()).await {
-            Ok(val) => {
-                if !tx.is_completed().await {
-                    tx.commit().await?;
-                }
-                Ok(val)
-            }
-            Err(err) => {
-                if !tx.is_completed().await {
-                    let _ = tx.rollback().await;
-                }
-                Err(err)
-            }
-        }
+        run_transaction_on_pool(&self.pool, &self.metrics, f).await
     }
 
     /// Executes a transactional closure with automatic retry on deadlock or serialization failure.
     pub async fn transaction_with_retry<F, Fut, T>(
         &self,
         max_retries: u32,
-        mut f: F,
+        f: F,
     ) -> Result<T, BeatrixError>
     where
         F: FnMut(PostgresTransaction) -> Fut,
         Fut: std::future::Future<Output = Result<T, BeatrixError>>,
     {
-        let mut attempt = 0;
-        loop {
-            let tx = self.begin().await?;
-            match f(tx.clone()).await {
-                Ok(val) => {
-                    if tx.is_completed().await {
-                        return Ok(val);
-                    }
-                    match tx.commit().await {
-                        Ok(()) => return Ok(val),
-                        Err(err) if err.is_retryable() && attempt < max_retries => {
-                            attempt += 1;
-                            tokio::time::sleep(Duration::from_millis(
-                                25 * 2u64.pow(attempt.min(6)),
-                            ))
-                            .await;
-                            continue;
-                        }
-                        Err(err) => return Err(err),
-                    }
-                }
-                Err(err) => {
-                    if !tx.is_completed().await {
-                        let _ = tx.rollback().await;
-                    }
-                    if err.is_retryable() && attempt < max_retries {
-                        attempt += 1;
-                        tokio::time::sleep(Duration::from_millis(25 * 2u64.pow(attempt.min(6))))
-                            .await;
-                        continue;
-                    }
-                    return Err(err);
-                }
-            }
-        }
+        run_transaction_with_retry_on_pool(&self.pool, &self.metrics, max_retries, f).await
     }
 
     /// Executes raw SQL directly on the pool (useful for DDL / migrations).
