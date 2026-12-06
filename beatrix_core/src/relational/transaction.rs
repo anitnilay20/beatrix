@@ -35,10 +35,19 @@ impl IsolationLevel {
     }
 }
 
+#[derive(Debug, Clone)]
+enum TxState {
+    Active,
+    Committed,
+    RolledBack,
+    Failed(String),
+}
+
 /// Active PostgreSQL transaction supporting nested savepoints and `Database` trait operations.
 #[derive(Clone)]
 pub struct PostgresTransaction {
     inner: Arc<Mutex<Option<sqlx::Transaction<'static, sqlx::Postgres>>>>,
+    state: Arc<Mutex<TxState>>,
     metrics: Arc<PoolMetrics>,
 }
 
@@ -49,6 +58,7 @@ impl PostgresTransaction {
     ) -> Self {
         Self {
             inner: Arc::new(Mutex::new(Some(tx))),
+            state: Arc::new(Mutex::new(TxState::Active)),
             metrics,
         }
     }
@@ -157,31 +167,81 @@ impl PostgresTransaction {
         })
     }
 
-    /// Returns `true` if `commit` or `rollback` has already been called on this transaction.
+    /// Returns `true` if `commit` or `rollback` has completed on this transaction.
+    /// Waits for any in-flight commit or rollback to finish before returning.
     pub async fn is_completed(&self) -> bool {
         self.inner.lock().await.is_none()
     }
 
-    /// Commits the transaction.
+    /// Commits the transaction, holding the transaction lock until completion so
+    /// any concurrent `is_completed()` or wrapper finalizer observes the final outcome.
     pub async fn commit(self) -> Result<(), BeatrixError> {
-        let tx = {
-            let mut guard = self.inner.lock().await;
-            guard.take().ok_or_else(|| {
-                BeatrixError::ValidationError("Transaction already completed".into())
-            })?
-        };
-        tx.commit().await.map_err(BeatrixError::from)
+        let mut guard = self.inner.lock().await;
+        let tx = guard
+            .take()
+            .ok_or_else(|| BeatrixError::ValidationError("Transaction already completed".into()))?;
+        match tx.commit().await.map_err(BeatrixError::from) {
+            Ok(()) => {
+                *self.state.lock().await = TxState::Committed;
+                Ok(())
+            }
+            Err(err) => {
+                *self.state.lock().await = TxState::Failed(err.to_string());
+                Err(err)
+            }
+        }
     }
 
     /// Explicitly rolls back the transaction.
     pub async fn rollback(self) -> Result<(), BeatrixError> {
-        let tx = {
-            let mut guard = self.inner.lock().await;
-            guard.take().ok_or_else(|| {
-                BeatrixError::ValidationError("Transaction already completed".into())
-            })?
-        };
-        tx.rollback().await.map_err(BeatrixError::from)
+        let mut guard = self.inner.lock().await;
+        let tx = guard
+            .take()
+            .ok_or_else(|| BeatrixError::ValidationError("Transaction already completed".into()))?;
+        match tx.rollback().await.map_err(BeatrixError::from) {
+            Ok(()) => {
+                *self.state.lock().await = TxState::RolledBack;
+                Ok(())
+            }
+            Err(err) => {
+                *self.state.lock().await = TxState::Failed(err.to_string());
+                Err(err)
+            }
+        }
+    }
+
+    async fn finish_commit(self) -> Result<(), BeatrixError> {
+        let mut guard = self.inner.lock().await;
+        if let Some(tx) = guard.take() {
+            return match tx.commit().await.map_err(BeatrixError::from) {
+                Ok(()) => {
+                    *self.state.lock().await = TxState::Committed;
+                    Ok(())
+                }
+                Err(err) => {
+                    *self.state.lock().await = TxState::Failed(err.to_string());
+                    Err(err)
+                }
+            };
+        }
+        match self.state.lock().await.clone() {
+            TxState::Committed | TxState::Active => Ok(()),
+            TxState::RolledBack => Err(BeatrixError::ValidationError(
+                "Transaction was rolled back by callback".into(),
+            )),
+            TxState::Failed(msg) => Err(BeatrixError::ValidationError(msg)),
+        }
+    }
+
+    async fn finish_rollback(self) {
+        let mut guard = self.inner.lock().await;
+        if let Some(tx) = guard.take() {
+            let res = tx.rollback().await.map_err(BeatrixError::from);
+            *self.state.lock().await = match res {
+                Ok(()) => TxState::RolledBack,
+                Err(e) => TxState::Failed(e.to_string()),
+            };
+        }
     }
 }
 
@@ -198,15 +258,11 @@ where
     let tx = PostgresTransaction::new(raw_tx, metrics.clone());
     match f(tx.clone()).await {
         Ok(val) => {
-            if !tx.is_completed().await {
-                tx.commit().await?;
-            }
+            tx.finish_commit().await?;
             Ok(val)
         }
         Err(err) => {
-            if !tx.is_completed().await {
-                let _ = tx.rollback().await;
-            }
+            tx.finish_rollback().await;
             Err(err)
         }
     }
@@ -227,25 +283,17 @@ where
         let raw_tx = pool.begin().await.map_err(BeatrixError::from)?;
         let tx = PostgresTransaction::new(raw_tx, metrics.clone());
         match f(tx.clone()).await {
-            Ok(val) => {
-                if tx.is_completed().await {
-                    return Ok(val);
+            Ok(val) => match tx.finish_commit().await {
+                Ok(()) => return Ok(val),
+                Err(err) if err.is_retryable() && attempt < max_retries => {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(25 * 2u64.pow(attempt.min(6)))).await;
+                    continue;
                 }
-                match tx.commit().await {
-                    Ok(()) => return Ok(val),
-                    Err(err) if err.is_retryable() && attempt < max_retries => {
-                        attempt += 1;
-                        tokio::time::sleep(Duration::from_millis(25 * 2u64.pow(attempt.min(6))))
-                            .await;
-                        continue;
-                    }
-                    Err(err) => return Err(err),
-                }
-            }
+                Err(err) => return Err(err),
+            },
             Err(err) => {
-                if !tx.is_completed().await {
-                    let _ = tx.rollback().await;
-                }
+                tx.finish_rollback().await;
                 if err.is_retryable() && attempt < max_retries {
                     attempt += 1;
                     tokio::time::sleep(Duration::from_millis(25 * 2u64.pow(attempt.min(6)))).await;
