@@ -1,6 +1,6 @@
 use super::{
     column::Column, data_type::bind::BindValue, db::Database, error::BeatrixError,
-    query::QueryBuilder, table::TableDetails,
+    helpers::escape_ident, query::QueryBuilder, table::TableDetails,
 };
 
 /// Trait implemented by `#[derive(RelationalModel)]` for structs that can be inserted.
@@ -10,11 +10,20 @@ pub trait Insertable<DB: sqlx::Database>: Send + Sync {
 }
 
 #[derive(Debug, Clone)]
+pub enum ConflictTarget {
+    Any,
+    Columns(Vec<String>),
+    Constraint(String),
+}
+
+#[derive(Debug, Clone)]
 pub enum OnConflict {
-    DoNothing,
+    DoNothing(ConflictTarget),
     DoUpdate {
-        target_columns: Vec<String>,
+        target: ConflictTarget,
         update_columns: Vec<String>,
+        raw_assignments: Vec<(String, String)>,
+        where_clause: Option<String>,
     },
 }
 
@@ -88,7 +97,23 @@ impl<T: Send + Sync, Backend: sqlx::Database> Insert<T, Backend> {
 
     /// Appends `ON CONFLICT DO NOTHING`.
     pub fn on_conflict_do_nothing(mut self) -> Self {
-        self.on_conflict = Some(OnConflict::DoNothing);
+        self.on_conflict = Some(OnConflict::DoNothing(ConflictTarget::Any));
+        self
+    }
+
+    /// Appends `ON CONFLICT (target_columns...) DO NOTHING` (for composite keys / idempotent seeding).
+    pub fn on_conflict_do_nothing_on(mut self, target_columns: &[&str]) -> Self {
+        self.on_conflict = Some(OnConflict::DoNothing(ConflictTarget::Columns(
+            target_columns.iter().map(|s| s.to_string()).collect(),
+        )));
+        self
+    }
+
+    /// Appends `ON CONFLICT ON CONSTRAINT "constraint" DO NOTHING`.
+    pub fn on_conflict_constraint_do_nothing(mut self, constraint: &str) -> Self {
+        self.on_conflict = Some(OnConflict::DoNothing(ConflictTarget::Constraint(
+            constraint.to_string(),
+        )));
         self
     }
 
@@ -99,8 +124,60 @@ impl<T: Send + Sync, Backend: sqlx::Database> Insert<T, Backend> {
         update_columns: &[&str],
     ) -> Self {
         self.on_conflict = Some(OnConflict::DoUpdate {
-            target_columns: target_columns.iter().map(|s| s.to_string()).collect(),
+            target: ConflictTarget::Columns(target_columns.iter().map(|s| s.to_string()).collect()),
             update_columns: update_columns.iter().map(|s| s.to_string()).collect(),
+            raw_assignments: Vec::new(),
+            where_clause: None,
+        });
+        self
+    }
+
+    /// Appends `ON CONFLICT (targets) DO UPDATE SET col = EXCLUDED.col, raw_col = raw_expr, ...`.
+    pub fn on_conflict_do_update_with_raw(
+        mut self,
+        target_columns: &[&str],
+        update_columns: &[&str],
+        raw_assignments: &[(&str, &str)],
+    ) -> Self {
+        self.on_conflict = Some(OnConflict::DoUpdate {
+            target: ConflictTarget::Columns(target_columns.iter().map(|s| s.to_string()).collect()),
+            update_columns: update_columns.iter().map(|s| s.to_string()).collect(),
+            raw_assignments: raw_assignments
+                .iter()
+                .map(|(c, e)| (c.to_string(), e.to_string()))
+                .collect(),
+            where_clause: None,
+        });
+        self
+    }
+
+    /// Appends `ON CONFLICT ON CONSTRAINT "constraint" DO UPDATE SET col = EXCLUDED.col, ...`.
+    pub fn on_conflict_constraint_do_update(
+        mut self,
+        constraint: &str,
+        update_columns: &[&str],
+    ) -> Self {
+        self.on_conflict = Some(OnConflict::DoUpdate {
+            target: ConflictTarget::Constraint(constraint.to_string()),
+            update_columns: update_columns.iter().map(|s| s.to_string()).collect(),
+            raw_assignments: Vec::new(),
+            where_clause: None,
+        });
+        self
+    }
+
+    /// Appends `ON CONFLICT (targets) DO UPDATE SET ... WHERE <where_sql>`.
+    pub fn on_conflict_do_update_where(
+        mut self,
+        target_columns: &[&str],
+        update_columns: &[&str],
+        where_sql: &str,
+    ) -> Self {
+        self.on_conflict = Some(OnConflict::DoUpdate {
+            target: ConflictTarget::Columns(target_columns.iter().map(|s| s.to_string()).collect()),
+            update_columns: update_columns.iter().map(|s| s.to_string()).collect(),
+            raw_assignments: Vec::new(),
+            where_clause: Some(where_sql.to_string()),
         });
         self
     }
@@ -165,26 +242,40 @@ impl<T: Send + Sync, Backend: sqlx::Database> Insert<T, Backend> {
 
         if let Some(conflict) = &self.on_conflict {
             match conflict {
-                OnConflict::DoNothing => qb.push_sql(" ON CONFLICT DO NOTHING"),
+                OnConflict::DoNothing(target) => {
+                    let target_sql = format_conflict_target(target, open, close);
+                    qb.push_sql(&format!(" ON CONFLICT{} DO NOTHING", target_sql));
+                }
                 OnConflict::DoUpdate {
-                    target_columns,
+                    target,
                     update_columns,
+                    raw_assignments,
+                    where_clause,
                 } => {
-                    let targets: Vec<String> = target_columns
-                        .iter()
-                        .map(|c| format!("{}{}{}", open, c, close))
-                        .collect();
-                    let updates: Vec<String> = update_columns
+                    let target_sql = format_conflict_target(target, open, close);
+                    let mut updates: Vec<String> = update_columns
                         .iter()
                         .map(|c| {
-                            format!("{}{}{} = EXCLUDED.{}{}{}", open, c, close, open, c, close)
+                            let ec = escape_ident(c);
+                            format!("{}{}{} = EXCLUDED.{}{}{}", open, ec, close, open, ec, close)
                         })
                         .collect();
+                    for (col, expr) in raw_assignments {
+                        updates.push(format!("{}{}{} = {}", open, escape_ident(col), close, expr));
+                    }
+                    if updates.is_empty() {
+                        return Err(BeatrixError::ValidationError(
+                            "ON CONFLICT DO UPDATE requires at least one update column or raw assignment".into(),
+                        ));
+                    }
                     qb.push_sql(&format!(
-                        " ON CONFLICT ({}) DO UPDATE SET {}",
-                        targets.join(", "),
+                        " ON CONFLICT{} DO UPDATE SET {}",
+                        target_sql,
                         updates.join(", ")
                     ));
+                    if let Some(w) = where_clause {
+                        qb.push_sql(&format!(" WHERE {}", w));
+                    }
                 }
             }
         }
@@ -231,5 +322,21 @@ impl<T: Send + Sync, Backend: sqlx::Database> Insert<T, Backend> {
     {
         let qb = self.to_sql(db)?;
         db.fetch_all::<A>(&qb).await
+    }
+}
+
+fn format_conflict_target(target: &ConflictTarget, open: &str, close: &str) -> String {
+    match target {
+        ConflictTarget::Any => String::new(),
+        ConflictTarget::Columns(cols) => {
+            let quoted: Vec<String> = cols
+                .iter()
+                .map(|c| format!("{}{}{}", open, escape_ident(c), close))
+                .collect();
+            format!(" ({})", quoted.join(", "))
+        }
+        ConflictTarget::Constraint(name) => {
+            format!(" ON CONSTRAINT {}{}{}", open, escape_ident(name), close)
+        }
     }
 }

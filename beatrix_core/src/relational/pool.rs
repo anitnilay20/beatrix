@@ -1,12 +1,22 @@
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use sqlx::postgres::PgPoolOptions;
-use sqlx::PgPool;
+use sqlx::postgres::{PgPoolOptions, PgRow};
+use sqlx::{Decode, FromRow, PgPool, Type};
 
 use super::db::postgres::Postgres;
 use super::error::BeatrixError;
+use super::migrations::{Migration, MigrationRecord, MigrationRunner};
+use super::raw::{
+    exec_raw, fetch_all_raw, fetch_one_raw, fetch_optional_raw, fetch_scalar_optional_raw,
+    fetch_scalar_raw, IntoRawQuery,
+};
+use super::transaction::{
+    run_transaction_on_pool, run_transaction_with_retry_on_pool, IsolationLevel,
+    PostgresTransaction,
+};
 
 /// Configuration for the PostgreSQL connection pool.
 #[derive(Debug, Clone)]
@@ -217,6 +227,133 @@ impl PostgresPool {
     /// Gracefully closes the connection pool.
     pub async fn close(&self) {
         self.pool.close().await;
+    }
+
+    /// Begins a new PostgreSQL transaction (`BeatrixTx`).
+    pub async fn begin(&self) -> Result<PostgresTransaction, BeatrixError> {
+        let tx = self.pool.begin().await.map_err(BeatrixError::from)?;
+        Ok(PostgresTransaction::new(tx, self.metrics.clone()))
+    }
+
+    /// Begins a new PostgreSQL transaction with the specified isolation level.
+    pub async fn begin_with_isolation(
+        &self,
+        level: IsolationLevel,
+    ) -> Result<PostgresTransaction, BeatrixError> {
+        let tx = self.begin().await?;
+        tx.set_isolation_level(level).await?;
+        Ok(tx)
+    }
+
+    /// Executes a closure inside a transaction, committing on `Ok` and rolling back on `Err`.
+    pub async fn transaction<F, Fut, T>(&self, f: F) -> Result<T, BeatrixError>
+    where
+        F: FnOnce(PostgresTransaction) -> Fut,
+        Fut: std::future::Future<Output = Result<T, BeatrixError>>,
+    {
+        run_transaction_on_pool(&self.pool, &self.metrics, f).await
+    }
+
+    /// Executes a transactional closure with automatic retry on deadlock or serialization failure.
+    pub async fn transaction_with_retry<F, Fut, T>(
+        &self,
+        max_retries: u32,
+        f: F,
+    ) -> Result<T, BeatrixError>
+    where
+        F: FnMut(PostgresTransaction) -> Fut,
+        Fut: std::future::Future<Output = Result<T, BeatrixError>>,
+    {
+        run_transaction_with_retry_on_pool(&self.pool, &self.metrics, max_retries, f).await
+    }
+
+    /// Executes a parameterized SQL statement against the pool and returns affected rows.
+    pub async fn execute(&self, query: impl IntoRawQuery) -> Result<u64, BeatrixError> {
+        exec_raw(&self.pool, &self.metrics, query).await
+    }
+
+    /// Executes a parameterized query (including `RETURNING`) and returns one row.
+    pub async fn query_one<T>(&self, query: impl IntoRawQuery) -> Result<T, BeatrixError>
+    where
+        T: Send + Unpin + for<'r> FromRow<'r, PgRow>,
+    {
+        fetch_one_raw(&self.pool, &self.metrics, query).await
+    }
+
+    /// Executes a parameterized query and returns an optional row.
+    pub async fn query_optional<T>(
+        &self,
+        query: impl IntoRawQuery,
+    ) -> Result<Option<T>, BeatrixError>
+    where
+        T: Send + Unpin + for<'r> FromRow<'r, PgRow>,
+    {
+        fetch_optional_raw(&self.pool, &self.metrics, query).await
+    }
+
+    /// Executes a parameterized query and returns all matching rows.
+    pub async fn query_all<T>(&self, query: impl IntoRawQuery) -> Result<Vec<T>, BeatrixError>
+    where
+        T: Send + Unpin + for<'r> FromRow<'r, PgRow>,
+    {
+        fetch_all_raw(&self.pool, &self.metrics, query).await
+    }
+
+    /// Executes a parameterized query and returns a single scalar value.
+    pub async fn query_scalar<S>(&self, query: impl IntoRawQuery) -> Result<S, BeatrixError>
+    where
+        S: Send + Unpin + for<'r> Decode<'r, sqlx::Postgres> + Type<sqlx::Postgres>,
+    {
+        fetch_scalar_raw(&self.pool, &self.metrics, query).await
+    }
+
+    /// Executes a parameterized query and returns an optional scalar value.
+    pub async fn query_scalar_optional<S>(
+        &self,
+        query: impl IntoRawQuery,
+    ) -> Result<Option<S>, BeatrixError>
+    where
+        S: Send + Unpin + for<'r> Decode<'r, sqlx::Postgres> + Type<sqlx::Postgres>,
+    {
+        fetch_scalar_optional_raw(&self.pool, &self.metrics, query).await
+    }
+
+    /// Runs an embedded `sqlx::migrate::Migrator` (e.g., `sqlx::migrate!("./migrations")`) on this pool.
+    pub async fn run_migrator(
+        &self,
+        migrator: &sqlx::migrate::Migrator,
+    ) -> Result<(), BeatrixError> {
+        migrator
+            .run(&self.pool)
+            .await
+            .map_err(|e| BeatrixError::MigrationError(e.to_string()))
+    }
+
+    /// Applies Beatrix `Migration` definitions on this pool.
+    pub async fn migrate(&self, migrations: &[Migration]) -> Result<Vec<i64>, BeatrixError> {
+        let db = Postgres::from_pool(self.pool.clone(), self.metrics.clone());
+        MigrationRunner::apply(&db, migrations).await
+    }
+
+    /// Loads `<version>_<name>.up.sql` files from `dir` and applies pending migrations.
+    pub async fn migrate_dir(&self, dir: impl AsRef<Path>) -> Result<Vec<i64>, BeatrixError> {
+        let migrations = MigrationRunner::load_from_dir(dir.as_ref())?;
+        self.migrate(&migrations).await
+    }
+
+    /// Rolls back the most recently applied Beatrix migration on this pool.
+    pub async fn rollback_last(
+        &self,
+        migrations: &[Migration],
+    ) -> Result<Option<i64>, BeatrixError> {
+        let db = Postgres::from_pool(self.pool.clone(), self.metrics.clone());
+        MigrationRunner::rollback_last(&db, migrations).await
+    }
+
+    /// Lists all applied Beatrix migrations on this pool.
+    pub async fn applied_migrations(&self) -> Result<Vec<MigrationRecord>, BeatrixError> {
+        let db = Postgres::from_pool(self.pool.clone(), self.metrics.clone());
+        MigrationRunner::applied_migrations(&db).await
     }
 }
 
